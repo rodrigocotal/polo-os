@@ -1,0 +1,20 @@
+{
+  "name": "PoloOS",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "remoteUser": "root",
+  "runArgs": [
+    "--privileged"
+  ],
+  "mounts": [
+    "type=tmpfs,destination=/var/lib/polod",
+    "type=tmpfs,destination=/run/polod"
+  ],
+  "containerEnv": {
+    "CGO_ENABLED": "0",
+    "POLO_STATE_DIR": "/var/lib/polod",
+    "POLO_SOCKET": "/run/polod/owner.sock"
+  },
+  "postCreateCommand": "make build"
+}

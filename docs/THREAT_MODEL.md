@@ -1,0 +1,173 @@
+# PoloOS threat model
+
+This document says who PoloOS defends against, what each control is meant to
+stop, and what it does not stop. It describes slice 1; where a control is not
+built yet, `docs/STATUS.md` says so.
+
+## 1. What is protected
+
+| Asset | Where it lives |
+|---|---|
+| The owner's real credentials | the vault, inside `polod`, encrypted at rest |
+| The owner's decisions (approvals, grants) | `polod` state on the host |
+| The approval channel | the owner socket, a Unix socket on the host |
+| The outside world as seen through the owner's accounts | reachable only through the gatekeeper |
+| The record of what happened | `polod`'s record directory, hash-chained and signed |
+| The host itself | outside every world |
+
+## 2. Who the adversary is
+
+PoloOS assumes **the agent can be turned against its owner by anything it
+reads**. The adversary is therefore:
+
+1. **A turned agent.** It is root in its world, runs arbitrary code there, and
+   wants to move the owner's data or money, or to hide what it did.
+2. **Content the agent reads**: web pages, mail, documents, API responses. It
+   carries instructions aimed at the agent (prompt injection).
+3. **An outside service** that an allowed request reaches. It may answer with
+   hostile content, redirects, or names that resolve to internal addresses.
+4. **A fork or helper** that was turned while doing a task for its parent.
+
+Out of scope for slice 1: a hostile owner, an attacker with root on the host,
+physical access, supply-chain attacks on the base image beyond the checksum
+pin, and denial of service against the host by resource exhaustion (worlds
+have no CPU, memory or disk quota in this slice).
+
+## 3. Trust boundaries
+
+1. Nothing inside a world is trusted: not the agent, not its files, not what
+   it says about itself.
+2. Real secrets, grants, the approval channel, the journal and the record live
+   in `polod` on the host. No world can read or write them.
+3. A world has exactly one network path: to the gatekeeper.
+4. Namespace mode shares the host kernel. It is a development boundary. The
+   production boundary is a microVM per world.
+
+## 4. Controls, and the claim each one makes
+
+### 4.1 World isolation (namespace mode)
+
+**Claim.** A world cannot read host files, see host processes, act as a
+privileged host user, open a network connection to anything but the
+gatekeeper, or reach the owner socket.
+
+**How.** User, mount, PID, UTS, IPC and network namespaces; `pivot_root`; a
+network namespace with only a loopback interface, into which `polod` places
+its own listeners; world root mapped to an unprivileged host id; a reduced
+capability bounding set, `no_new_privs`, and no nested user namespaces.
+
+**Not claimed.**
+
+- The kernel is shared. Any kernel vulnerability reachable from an
+  unprivileged user namespace is a host compromise. There is no seccomp filter
+  in this slice. This is why namespace mode is called a development boundary.
+- All worlds share one id range on the host. Worlds are separated from each
+  other by their namespaces, not by distinct ids.
+- A world can read global, non-secret host facts through `/proc` (kernel
+  version, load, memory totals).
+- There are no resource limits. A world can fill the disk or use all memory.
+
+### 4.2 The gatekeeper
+
+**Claim.** Every request that leaves a world was decided by policy as allow,
+ask or deny, with deny as the default, and was recorded. A request cannot
+reach loopback, private, link-local, multicast or metadata addresses, whether
+by name, by literal address, by redirect, or by a name that changes its
+address between check and use.
+
+**How.** The gatekeeper is the only thing a world's network namespace can
+reach. It terminates TLS so that it sees method and path. It resolves names
+itself and connects to the address it checked. It does not follow redirects.
+
+**Not claimed.**
+
+- Covert channels inside allowed requests. If policy allows `GET` to a host,
+  the agent can put data in the URL. Policy and taint limit where that can go;
+  they do not make an allowed destination safe.
+- Protocols other than HTTP and HTTPS. There are none: anything else is
+  refused.
+- Sites that reject interception (pinned certificates, client certificates)
+  do not work.
+- The gatekeeper trusts the host's resolver and trust store.
+
+### 4.3 Vault and surrogates
+
+**Claim.** A real credential never enters a world and never appears in the
+record. A world's surrogate works only from that world, only towards the
+secret's bound destination, and only in the bound header.
+
+**Not claimed.** A turned agent can still *use* a credential through allowed
+requests to the bound destination. Surrogates stop theft of the credential,
+not misuse through the front door; misuse is what policy, approvals and taint
+are for. An outside service that reflects the credential back in a response
+would leak it to the world; the gatekeeper does not scan responses in this
+slice.
+
+### 4.4 Approvals and grants
+
+**Claim.** Only the owner, over the owner socket, can approve. A grant covers
+exactly the world, destination, method, path pattern and purpose it names,
+within its scope. A world cannot mint, widen or transfer a grant, and a fork
+never gets more than its parent chose to delegate.
+
+**Not claimed.** The purpose text is written by the agent. The owner reads it,
+but it is a label, not a proof. A `standing` grant is as dangerous as the
+requests it covers. The owner can be worn down by too many prompts; tuning
+that is an open problem.
+
+### 4.5 Taint and quarantine
+
+**Claim.** Once a world has received a response from a destination policy does
+not mark trusted, nothing is allowed automatically any more except reads from
+trusted destinations. The label cannot be removed from inside; only a rollback
+to a checkpoint taken before the label clears it. A quarantine fork can read
+hostile content without credentials, and only a schema-checked result returns.
+
+**Not claimed.**
+
+- Prompt injection is contained, not solved. A tainted agent can still ask,
+  and the owner can still say yes to the wrong thing.
+- A result of typed, bounded fields can still carry a few bits chosen by the
+  attacker (a number, a choice among enum values). The bound limits how much;
+  it is not zero.
+- Trust is declared by the owner in policy. A trusted destination that relays
+  attacker text (a mailbox, a shared document) defeats the label unless it is
+  marked untrusted, and then the agent is tainted most of the time.
+- `private` is tracked, shown to the owner on approval prompts and carried
+  along with results and merges, but it does not change decisions by itself
+  in this slice.
+
+### 4.6 Outbox, journal and rollback
+
+**Claim.** A `final` action is held for its hold period before it leaves, and
+the owner can cancel it. It is delivered at most once by `polod`, and exactly
+once when `polod` is not killed in the middle of the delivery itself. Every
+outside effect is journalled with its class. A rollback restores the world's
+files, undoes what has an inverse, and tells the owner precisely what is left.
+
+**Not claimed.** Sent mail and payments stay final. The outbox only buys a
+delay. If `polod` dies during the delivery request itself, the outcome is
+unknown; the item is marked uncertain and is not sent again without the
+owner. Inverse requests can fail; those effects are listed as needing the
+owner. Process memory is not checkpointed.
+
+### 4.7 The record
+
+**Claim.** Any change to a recorded entry, and any removal of entries covered
+by the signed head, is detected by `polo log verify`, which names the first
+bad entry. The head signature verifies against the exported public key.
+
+**Not claimed.** An attacker with root on the host can read the signing key
+and rewrite the whole record; tamper evidence against the host needs the key
+in a TPM and the head witnessed elsewhere (see `docs/ROADMAP.md`). Rolling the
+log and the head back together to an older, consistent pair is only detected
+by someone who kept a later head. The owner should export heads regularly.
+
+## 5. Known hard problems
+
+- Sent mail and payments stay final. The outbox only buys a delay.
+- Reading request bodies means intercepting encrypted traffic, which some
+  sites reject.
+- An agent that reads an inbox is tainted most of the time, so the number of
+  approval prompts will need tuning.
+- Prompt injection is contained, not solved.

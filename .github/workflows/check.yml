@@ -1,0 +1,26 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The repository test scans the whole history for secrets.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      # The acceptance tests create namespaces, overlay mounts and network
+      # interfaces, so make check runs as root. Nothing is skipped without it.
+      - name: make check
+        run: sudo -E env "PATH=$PATH" make check

@@ -1,0 +1,370 @@
+# PoloOS design
+
+This document describes the v0.3 design and how slice 1 implements its core.
+`docs/STATUS.md` says which parts exist today; `docs/THREAT_MODEL.md` says what
+each control does and does not claim; `docs/ROADMAP.md` lists what is left out.
+
+"PoloOS" is a working name. It appears only as `PoloOS` (the product), `polod`
+(the daemon), `polo` (the owner's tool), `gate.polo.internal` (the address
+inside a world) and the `POLO_` prefix for environment variables, so a rename
+is a plain search-and-replace. A test enforces this.
+
+## 1. The v0.3 design
+
+PoloOS is an open, self-hosted computer for one always-on AI agent. The agent
+lives on the box for months and works for one person or one role, using that
+person's accounts. **The operating system is the surface the agent uses. People
+talk to the agent and never to the OS.** The only human touchpoints are the
+chat with the agent and an approval prompt on a separate channel.
+
+PoloOS assumes the agent can be turned against its owner by anything it reads.
+It does not try to make the agent trustworthy. It limits what a turned agent
+can do, lets the owner undo what can be undone, and keeps a record the agent
+cannot alter.
+
+1. **The agent lives in.** Each agent has a long-lived home world holding its
+   harness, memory and skills. The model stays outside. Any agent or model can
+   be used.
+2. **One gatekeeper, outside the agent's VM.** It alone decides every app
+   action and every network request. In production a VM boundary separates
+   agent and gatekeeper.
+3. **Approvals leave the chat.** Prompts reach the owner on a separate channel
+   the agent cannot see or forge. A yes becomes a grant tied to one
+   destination and purpose.
+4. **Taint rule.** A world that has read untrusted content or private data
+   loses automatic approval. Risky reading happens in a fork with no
+   credentials. PoloOS tracks this per world, at the world's boundary, because
+   the agent is root inside its own world.
+5. **Real undo.** The home world checkpoints continuously and can be rolled
+   back. Outbound actions wait briefly in an outbox, and a journal marks each
+   as reversible, refundable or final, so a rollback shows what cannot be
+   taken back.
+6. **A record the owner owns.** The host writes a signed, hash-chained log of
+   every action, decision, approval and rollback, which can be exported and
+   verified.
+7. **Fleets with nobody at the console.** No login. Accounts are added by
+   scanning a code. Each agent has its own identity and a time-limited
+   delegation from its owner. Helpers get narrower rights. One signed policy
+   covers every agent.
+8. **Sleep.** An idle agent is suspended to disk and woken by a timer or a
+   message.
+
+Carried over from earlier versions: an immutable host with one daemon, a vault
+that swaps in real credentials at the exit, Ubuntu inside with the agent as
+root, and a typed tool surface for outside harnesses.
+
+Slice 1 proves points 2 to 6 end to end on an ordinary Linux host, with a
+scripted agent and fake outside services. It is not a bootable OS image.
+Points 1, 7 and 8 are only present as far as slice 1 needs them (a home world
+exists; there is one owner and no fleet; nothing sleeps).
+
+## 2. Trust boundaries
+
+These four statements are the design. Everything else follows from them.
+
+1. **Nothing inside a world is trusted**: not the agent, not its files, not
+   what it says about itself. `polod` treats every byte that comes out of a
+   world as hostile input.
+2. **Real secrets, grants, the approval channel, the journal and the record
+   live in `polod` on the host.** No world can read or write them.
+3. **A world has exactly one network path: to the gatekeeper.**
+4. **Namespace mode shares the host kernel. It is a development boundary.**
+   The production boundary is a microVM per world (stretch S1, not built in
+   this slice unless `docs/STATUS.md` says otherwise). Nothing in this
+   repository claims more than that.
+
+## 3. Processes and channels
+
+```
+            owner                                   outside services
+              |  polo (CLI)                                ^
+              v                                            |
+   /run/polod/owner.sock  (Unix socket, host only)         |
+              |                                            |
+   +----------+--------------------------------------------+---------+
+   | polod (root, host)                                              |
+   |   world manager   gatekeeper   vault   approvals+grants         |
+   |   outbox          journal      record  taint labels             |
+   +----+----------------------+-------------------------------------+
+        | control socketpair   | listeners that live inside the
+        | (exec requests)      | world's network namespace
+   +----+----------------------+-------------------------------------+
+   | world "home"   (user, mount, PID, UTS, IPC, network namespaces) |
+   |   pid 1: world init (polod's own code, reduced privileges)      |
+   |   the agent, as root on an Ubuntu userland                      |
+   |   http://gate.polo.internal/       agent API                    |
+   |   http://gate.polo.internal:3128   forward proxy (HTTP, HTTPS)  |
+   +-----------------------------------------------------------------+
+```
+
+There are two binaries.
+
+- `polod` is the daemon. It runs as root on the host. It contains the world
+  manager, gatekeeper, vault, approvals, outbox, journal and record.
+- `polo` is the owner's tool. It talks to `polod` over a Unix socket in a
+  root-only directory on the host. In slice 1 it stands in for the future
+  approval app.
+
+The owner socket is a path on the host filesystem. A world has its own mount
+namespace and its own root, so the path does not exist there, and the owner API
+is served on no TCP port at all.
+
+## 4. Worlds
+
+A world is an isolated environment with an Ubuntu 24.04 userland in which the
+agent is root. The **home world** is long-lived. **Forks** are disposable
+copies, used for helpers, trials and for reading untrusted content.
+
+### 4.1 Base image
+
+Every world starts from the Ubuntu Base 24.04 tarball published at
+`cdimage.ubuntu.com`, one per architecture. `internal/rootfs/pins.json` pins
+each tarball by SHA-256; the pins are the values in Ubuntu's `SHA256SUMS`, and
+`make rootfs` checks both. `polod` refuses to unpack a tarball that does not
+match its compiled-in pin.
+
+### 4.2 Layers
+
+A world's root filesystem is an overlay mount made by `polod` on the host:
+
+```
+upper      the world's writable layer (one per world)
+snapshot   for a fork: the parent's writable layer as frozen at a checkpoint
+system     generated by polod: gate CA certificate, /etc/hosts, defaults
+base       the pinned Ubuntu base, unpacked once and shared read-only
+```
+
+All files are stored with user and group ids shifted into the range that the
+world's user namespace maps, so that "root" inside is an ordinary unprivileged
+id outside.
+
+### 4.3 Isolation in namespace mode
+
+`polod` starts each world's first process (the world init, which is `polod`'s
+own code re-executed) in new **user, mount, PID, UTS, IPC and network
+namespaces**, plus a cgroup namespace.
+
+- **User namespace.** Id 0 inside maps to a high unprivileged id on the host
+  (2 000 000 and up). World root has no capability over anything the host
+  owns.
+- **Mount namespace and `pivot_root`.** The init makes its mount tree private,
+  mounts `/proc`, a small `/dev` and `/run` inside the world root, calls
+  `pivot_root` and detaches the old root. The host filesystem is then
+  unreachable by any path. The root overlay is mounted `nodev`.
+- **PID namespace.** The world sees only its own processes. Stopping a world
+  kills its init, and the kernel then kills every process in the namespace.
+- **Network namespace.** It contains a loopback interface and nothing else: no
+  virtual cable, no bridge, no route to anywhere. `polod` enters the namespace
+  once to create two listening sockets (the agent API and the proxy) and then
+  serves them from the host side. This is the world's only network path. A
+  connection's world is known from the listener that accepted it, so a world
+  cannot pretend to be another.
+- **Reduced capabilities.** Before any agent code runs, the init drops the
+  capability bounding set to a short list (no `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`,
+  `CAP_NET_RAW`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_MKNOD` and so on),
+  sets `no_new_privs`, forbids nested user namespaces, and makes itself
+  non-dumpable. Every process in the world descends from the init and inherits
+  these limits.
+- **cgroup.** Each world's processes sit in their own cgroup (v2), which
+  `polod` uses to freeze the world for a consistent checkpoint and to kill it.
+
+The init also acts as the world's exec agent: `polod` sends it a command and
+the standard streams over a socket pair, and the init starts the command. This
+avoids joining a user namespace from a multi-threaded Go program, and it means
+every process in a world is created inside the world. The init is treated as
+part of the world: `polod` believes nothing it says beyond exit statuses of the
+world's own commands.
+
+**What namespace mode is not.** The kernel is shared. A kernel bug that a world
+can reach is a host compromise. There is no system-call filter in this slice.
+Global information such as kernel version, load and memory totals is visible
+through `/proc`. Namespace mode is a development boundary; see
+`docs/THREAT_MODEL.md`.
+
+### 4.4 Checkpoint, rollback, fork, diff, merge, discard
+
+- **Checkpoint** freezes the world's processes (cgroup freezer), copies the
+  writable layer into an immutable snapshot, and thaws them. The snapshot
+  stores the world's taint labels and the position in the record at that
+  moment. **Process memory is not checkpointed in this slice.**
+- **Rollback** stops the world (its processes hold state from the future),
+  replaces the writable layer with the snapshot, restores the labels stored
+  with the checkpoint, undoes outside effects as far as they can be undone
+  (section 9), and writes the result to the record. The file tree after
+  rollback hashes to the same value as at the checkpoint.
+- **Fork** creates a new world whose lower layers are the parent's layers at a
+  checkpoint. The parent and the fork share those layers read-only; each has
+  its own writable layer. Fork changes are invisible to the parent.
+- **Diff** lists what a fork changed since it was forked.
+- **Merge** applies a fork's changes to the parent. If the parent changed any
+  of the same paths since the fork point, the merge is refused and the
+  conflicting paths are listed. A merge also carries the fork's taint labels
+  to the parent, because the files it brings may contain what the fork read.
+- **Discard** deletes a world. Discarding a fork leaves the parent unchanged.
+
+## 5. The gatekeeper
+
+The gatekeeper is the only way out of a world. It is a forward proxy for HTTP
+and HTTPS plus the agent API (section 10). Every request gets exactly one of
+three decisions: **allow, ask, deny. The default is deny.**
+
+### 5.1 Proxy and TLS interception
+
+- Plain HTTP requests are forwarded after a decision.
+- HTTPS goes through `CONNECT`. The gatekeeper answers the `CONNECT`, performs
+  the TLS handshake itself with a certificate for the requested name, reads the
+  real request, decides, and makes its own TLS connection to the destination,
+  verifying the destination's certificate against the host's trust store.
+- The certificates come from a certificate authority created per install. Its
+  private key is generated by `polod`, stored in a root-only file on the host
+  and never leaves `polod`. Worlds get only the CA certificate.
+- The gatekeeper never follows redirects. A redirect goes back to the world,
+  and the next request is decided like any other.
+
+Reading request bodies means intercepting encrypted traffic. Sites that pin
+certificates or require client certificates will reject this; such sites
+cannot be used from a world in this design.
+
+### 5.2 Policy
+
+Policy is a JSON file held by `polod`. Rules are ordered; the first rule that
+matches decides. A rule matches on **world, host, port, method and path** and
+returns allow, ask or deny. **No match means deny.** Policy also names the
+destinations the owner marks as trusted (section 8).
+
+A refusal is an HTTP 403 with a JSON body that states the decision, the cause,
+and what the agent can do next. For HTTPS the refusal is delivered inside the
+intercepted connection, so the agent sees the same JSON either way.
+
+### 5.3 Private-address protection
+
+The gatekeeper resolves names itself, on the host. It refuses loopback,
+private, link-local, multicast and cloud-metadata addresses (and the other
+special-purpose ranges that should never be a destination), and it connects to
+exactly the address it checked: resolution and connection happen in one step,
+with a literal address, and a second check runs on the socket just before
+`connect`. A name that resolves differently a moment later cannot change where
+the connection goes.
+
+The documentation ranges 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24 are
+deliberately not refused. The tests put their fake outside services there, so
+the checks are exercised without any exemption for tests.
+
+### 5.4 Circuit breaker
+
+Three denials in a row, or twenty in a session, pause the world's egress and
+raise an alert on the owner socket. While paused, every request is refused.
+Only the owner can resume (`polo world resume`).
+
+## 6. Vault and surrogates
+
+Real credentials stay on the host, encrypted at rest with a key kept in a
+root-only file. Each secret is bound to a destination and to the header it
+belongs in.
+
+A world receives a random **surrogate** per secret: a stand-in token that is
+worthless anywhere else. On an allowed request to the destination bound to the
+secret, the gatekeeper replaces the surrogate with the real value in the bound
+header. A surrogate that shows up anywhere else (another host, or the body or
+URL of any request) is denied, recorded, and counts toward the circuit
+breaker. The real value never appears in a world's files, environment or
+memory, and never in the record.
+
+## 7. Approvals and grants
+
+An "ask" creates a pending approval. The owner sees the full request
+description over the owner socket (`polo approvals list`), never through the
+agent. The agent gets a refusal that names the approval and tells it to retry
+after the owner has decided.
+
+A yes becomes a **grant** bound to one world, destination, method, path
+pattern and purpose, with a scope:
+
+| Scope | Meaning |
+|---|---|
+| `once` | exactly one matching request; also bound to the body the owner saw |
+| `task` | until the world's current task ends |
+| `until` | until a time |
+| `standing` | until revoked |
+
+Grants live in `polod`, keyed to the world. The agent never holds a token it
+could forge or pass on. Matching is exact. A world may delegate a grant to its
+fork only with a scope and expiry no wider than its own; a delegated grant is
+valid only while its parent grant is, so revoking the parent's grant revokes
+the fork's. Nothing inside a world can approve anything.
+
+## 8. Taint and quarantine
+
+The gatekeeper labels a world at its boundary, because the agent is root
+inside and cannot be asked to label itself.
+
+- A world gains the label `untrusted` when it receives a response from a
+  destination that policy does not mark trusted, and `private` when it
+  receives one from a connector marked private.
+- While a world is `untrusted`, every "allow" from policy becomes "ask",
+  except `GET` and `HEAD` to trusted destinations. Explicit grants still
+  apply.
+- Labels are stored with checkpoints, inherited by forks, and cleared only by
+  rolling back to a checkpoint taken before the label.
+- A **quarantine fork** has no surrogates and a read-only policy. Its result
+  returns to the parent as JSON checked against a schema the parent supplied.
+  A result made only of typed, bounded fields does not label the parent
+  `untrusted`. Any free-text field does.
+
+## 9. Connectors, outbox, journal
+
+A connector is a JSON manifest: base address, the secret it uses, whether it
+is private, and its actions. Each action has a method, a path pattern and a
+class:
+
+| Class | Meaning | On rollback |
+|---|---|---|
+| `reversible` | has an inverse request | the inverse is run |
+| `refundable` | can be undone only by a person | listed as "needs the owner" |
+| `final` | cannot be undone; held first | "cancelled while held" or "cannot be undone" |
+
+Agents call connectors through the agent API, and the gatekeeper makes the
+outside call. `final` actions wait in the **outbox** for their hold period,
+where the owner can cancel or release them. They are delivered exactly once,
+including when `polod` restarts during the hold. Every effect is written to
+the **journal** with its class and status.
+
+`polo world rollback` restores the files, runs the inverse of reversible
+effects made after the checkpoint, and prints the rest in groups: needs the
+owner, cannot be undone, cancelled while held.
+
+Sent mail and payments stay final. The outbox only buys a delay.
+
+## 10. The agent API
+
+Inside a world, `http://gate.polo.internal/` lets the agent:
+
+- read the rules that apply to it (policy summary, labels, pending approvals);
+- call a connector;
+- ask for a fork with a task and a result schema, and fetch the fork's result;
+- ask for a checkpoint;
+- send a report to the owner.
+
+The agent API can ask and can read. It cannot approve, resume, release, read a
+secret or touch the record.
+
+## 11. The record
+
+The record is an append-only JSON Lines file written only by `polod`. Each
+entry has a sequence number, time, type, world, payload, the previous entry's
+hash, and its own SHA-256 hash over a canonical encoding. `polod` signs the
+chain head with an Ed25519 key it creates on first start. `polo log verify`
+checks the chain and the signature; `polo log export` writes the log, the
+signed head and the public key for checking elsewhere. Secrets never appear in
+the record.
+
+## 12. Known hard problems
+
+These are stated plainly because the design does not solve them.
+
+- **Sent mail and payments stay final.** The outbox only buys a delay.
+- **Reading request bodies means intercepting encrypted traffic**, which some
+  sites reject.
+- **An agent that reads an inbox is tainted most of the time**, so the number
+  of approval prompts will need tuning.
+- **Prompt injection is contained, not solved.**

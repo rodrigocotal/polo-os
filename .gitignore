@@ -1,0 +1,16 @@
+# Build outputs
+/bin/
+
+# Downloaded base root filesystems and other caches (never committed)
+/.cache/
+
+# Go test binaries and profiles
+*.test
+*.out
+*.prof
+
+# Editor and OS noise
+.DS_Store
+*.swp
+.idea/
+.vscode/
