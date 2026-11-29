@@ -123,9 +123,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	err := best.run(c, args[bestWords:])
+	var exit *exitError
 	switch {
 	case err == nil:
 		return 0
+	case errors.As(err, &exit):
+		// A command run in a world: its exit status is ours.
+		return exit.code
 	case errors.Is(err, errFailed):
 		return 1
 	case errors.Is(err, flag.ErrHelp):

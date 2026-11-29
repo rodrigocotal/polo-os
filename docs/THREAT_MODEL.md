@@ -64,7 +64,13 @@ capability bounding set, `no_new_privs`, and no nested user namespaces.
 - All worlds share one id range on the host. Worlds are separated from each
   other by their namespaces, not by distinct ids.
 - A world can read global, non-secret host facts through `/proc` (kernel
-  version, load, memory totals).
+  version, load, memory totals), and the host paths of its own layer
+  directories in its mount table.
+- The world's init is `polod`'s code but lives inside the world and runs as
+  the same user as the agent. It is protected from the agent (not dumpable,
+  so it cannot be attached to or read through `/proc`, and it is pid 1), and
+  `polod` does not rely on that: the init holds no secret and `polod`
+  believes nothing it says except the exit statuses of the world's commands.
 - There are no resource limits. A world can fill the disk or use all memory.
 
 ### 4.2 The gatekeeper

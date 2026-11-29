@@ -18,7 +18,9 @@ import (
 
 	"polo/internal/ownerapi"
 	"polo/internal/record"
+	"polo/internal/rootfs"
 	"polo/internal/version"
+	"polo/internal/world"
 )
 
 // Config is polod's configuration. It comes from the environment.
@@ -33,16 +35,19 @@ type Config struct {
 	BaseCache string
 	// Isolation is "namespace" or "microvm". POLO_ISOLATION.
 	Isolation string
+	// CgroupName names polod's subtree in the cgroup v2 hierarchy. POLO_CGROUP.
+	CgroupName string
 }
 
 // ConfigFromEnv reads the configuration from POLO_ variables.
 func ConfigFromEnv() Config {
 	cfg := Config{
-		StateDir:  envOr("POLO_STATE_DIR", "/var/lib/polod"),
-		Socket:    envOr("POLO_SOCKET", ownerapi.DefaultSocket),
-		RootfsDir: os.Getenv("POLO_ROOTFS_DIR"),
-		BaseCache: os.Getenv("POLO_BASE_CACHE"),
-		Isolation: envOr("POLO_ISOLATION", "namespace"),
+		StateDir:   envOr("POLO_STATE_DIR", "/var/lib/polod"),
+		Socket:     envOr("POLO_SOCKET", ownerapi.DefaultSocket),
+		RootfsDir:  os.Getenv("POLO_ROOTFS_DIR"),
+		BaseCache:  os.Getenv("POLO_BASE_CACHE"),
+		Isolation:  envOr("POLO_ISOLATION", "namespace"),
+		CgroupName: envOr("POLO_CGROUP", "polod"),
 	}
 	if cfg.BaseCache == "" {
 		cfg.BaseCache = filepath.Join(cfg.StateDir, "base")
@@ -65,6 +70,10 @@ type Daemon struct {
 	mux     *http.ServeMux
 	started time.Time
 	lock    *os.File
+
+	// worlds is nil when no base image is available; worldsWhy says why.
+	worlds    *world.Manager
+	worldsWhy string
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.
@@ -157,13 +166,52 @@ func (d *Daemon) start() error {
 		return err
 	}
 
+	if err := d.startWorlds(); err != nil {
+		return err
+	}
+
 	d.mux = http.NewServeMux()
 	d.routes()
 	return nil
 }
 
+// startWorlds unpacks the pinned base image if needed and opens the world
+// manager. Without a base image polod still runs, but has no worlds.
+func (d *Daemon) startWorlds() error {
+	began := time.Now()
+	base, err := rootfs.Import(d.cfg.RootfsDir, d.cfg.BaseCache, world.IDBase)
+	if err != nil {
+		d.worldsWhy = err.Error()
+		d.log.Printf("worlds are unavailable: %v", err)
+		return nil
+	}
+	if took := time.Since(began); took > 200*time.Millisecond {
+		d.log.Printf("unpacked the pinned base image in %s", took.Round(time.Millisecond))
+	}
+	d.worlds, err = world.NewManager(world.Options{
+		Dir:         filepath.Join(d.cfg.StateDir, "worlds"),
+		LayerDir:    filepath.Join(d.cfg.StateDir, "layers"),
+		BaseDir:     base,
+		SystemFiles: world.DefaultSystemFiles(),
+		CgroupName:  d.cfg.CgroupName,
+		// The init of a world is this same binary. It is reached through
+		// /proc/self/exe because the world's user cannot search the
+		// directories on the way to it.
+		Exe:    "/proc/self/exe",
+		Record: d.rec,
+		Log:    d.log,
+	})
+	if err != nil {
+		return fmt.Errorf("world manager: %w", err)
+	}
+	return nil
+}
+
 // stop is the orderly shutdown of the subsystems, before close.
 func (d *Daemon) stop() {
+	if d.worlds != nil {
+		d.worlds.Shutdown()
+	}
 	if d.rec != nil {
 		if _, err := d.rec.Append("polod.stop", "", map[string]any{"uptime_seconds": int64(time.Since(d.started).Seconds())}); err != nil {
 			d.log.Printf("record: %v", err)
@@ -184,6 +232,7 @@ func (d *Daemon) close() {
 func (d *Daemon) routes() {
 	d.mux.HandleFunc("GET /v1/status", handler(d.ownerStatus))
 	d.logRoutes()
+	d.worldRoutes()
 }
 
 func (d *Daemon) ownerStatus(r *http.Request) (any, error) {

@@ -20,6 +20,7 @@ import (
 
 	"polo/internal/daemon"
 	"polo/internal/version"
+	"polo/internal/worldinit"
 )
 
 func main() {
@@ -27,6 +28,11 @@ func main() {
 		switch os.Args[1] {
 		case "version", "--version", "-version":
 			fmt.Println("polod", version.String())
+			return
+		case worldinit.Arg:
+			// polod re-executes itself with this argument as the first
+			// process of a world, inside the world's namespaces.
+			worldinit.Main()
 			return
 		case "help", "--help", "-h":
 			fmt.Println("usage: polod            run the daemon (configured by POLO_ environment variables)")

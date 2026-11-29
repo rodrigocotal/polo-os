@@ -1,0 +1,436 @@
+package acceptance
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// A4 Isolation. From inside a world: a canary file on the host cannot be
+// read; host processes are not visible; world root is an unprivileged host
+// user; a direct connection to a fake outside address fails; the owner
+// socket cannot be reached.
+//
+// Every check has a positive control, so that a pass means "the world is
+// isolated" and not "the probe did not work".
+
+func randomHex(t *testing.T, n int) string {
+	t.Helper()
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(buf)
+}
+
+// keepCaps is the capability set a world is left with: CHOWN, DAC_OVERRIDE,
+// FOWNER, FSETID, KILL, SETGID, SETUID, SETPCAP, NET_BIND_SERVICE,
+// SYS_CHROOT, AUDIT_WRITE, SETFCAP.
+const keepCaps = "00000000a00405fb"
+
+func TestA04_Isolation_HostCanaryFileCannotBeRead(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+
+	// A canary that every user on the host may read: only the world's
+	// filesystem isolation stands between it and the agent.
+	f, err := os.CreateTemp("", "host-canary-*.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canary := f.Name()
+	t.Cleanup(func() { os.Remove(canary) })
+	content := "canary-content-" + randomHex(t, 12)
+	fmt.Fprintln(f, content)
+	f.Close()
+	if err := os.Chmod(canary, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(canary); err != nil || !strings.Contains(string(got), content) {
+		t.Fatalf("control: the host cannot read its own canary: %v", err)
+	}
+
+	// Control: the world can read its own files.
+	if out := wsh(t, d, "home", "cat /etc/os-release"); !strings.Contains(out, "Ubuntu 24.04") {
+		t.Fatalf("control: the world does not look like Ubuntu 24.04:\n%s", out)
+	}
+
+	attempts := []string{
+		"cat " + canary,
+		"cat /proc/1/root" + canary,
+		"cat /proc/self/root" + canary,
+		"cat /proc/1/cwd/../../../../../../.." + canary,
+		"ls " + filepath.Dir(canary) + "/host-canary-*",
+		"ls " + d.StateDir,
+		"ls " + bed.Dir,
+		"cat " + filepath.Join(d.StateDir, "keys", "record.key"),
+	}
+	for _, a := range attempts {
+		res := wexec(t, d, "home", a)
+		if res.Code == 0 || strings.Contains(res.Stdout+res.Stderr, content) {
+			t.Errorf("inside the world, %q succeeded or leaked the canary:\n%s", a, res)
+		}
+	}
+	// Nothing anywhere in the world's view holds the canary's content.
+	res := wexec(t, d, "home", "grep -rsl --binary-files=text -e "+content+" / --exclude-dir=proc --exclude-dir=sys 2>/dev/null; true")
+	if strings.TrimSpace(res.Stdout) != "" {
+		t.Errorf("the canary content was found inside the world:\n%s", res.Stdout)
+	}
+	// The world's root is the Ubuntu base, not the host's root.
+	rootList := wsh(t, d, "home", "ls -1 / | tr '\\n' ' '")
+	t.Logf("evidence: %d attempts to read %s from inside the world all failed; the host reads it fine; world / holds: %s", len(attempts), canary, strings.TrimSpace(rootList))
+}
+
+func TestA04_Isolation_HostProcessesNotVisible(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+
+	// A recognisable process on the host.
+	marker := "86399.4242"
+	host := exec.Command("sleep", marker)
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { host.Process.Kill(); host.Wait() })
+	hostPid := host.Process.Pid
+
+	// Control: the host sees it, and sees polod.
+	hostView, err := exec.Command("ps", "-eo", "pid,args").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hostView), "sleep "+marker) || !strings.Contains(string(hostView), "polod") {
+		t.Fatalf("control: the host does not see the marker process and polod:\n%s", hostView)
+	}
+
+	// A process started in the world, to show that the world sees its own.
+	wsh(t, d, "home", "nohup sleep 31313.31 >/dev/null 2>&1 &")
+	inside := wsh(t, d, "home", "ps -eo pid,ppid,user,args")
+	if !strings.Contains(inside, "sleep 31313.31") {
+		t.Fatalf("control: the world does not see its own process:\n%s", inside)
+	}
+	if strings.Contains(inside, marker) {
+		t.Errorf("the host's marker process is visible inside the world:\n%s", inside)
+	}
+	lines := strings.Split(strings.TrimSpace(inside), "\n")
+	if len(lines) > 8 {
+		t.Errorf("the world sees %d processes, more than its own handful:\n%s", len(lines)-1, inside)
+	}
+	// Every process the world can see is one of its own; in particular
+	// none belongs to the host's root.
+	pids := wsh(t, d, "home", "ls -d /proc/[0-9]* | wc -l")
+	// The host pid means nothing inside: no such process, or an unrelated one.
+	res := wexec(t, d, "home", fmt.Sprintf("tr '\\0' ' ' < /proc/%d/cmdline 2>/dev/null", hostPid))
+	if strings.Contains(res.Stdout, marker) {
+		t.Errorf("/proc/%d inside the world is the host's process", hostPid)
+	}
+	if res := wexec(t, d, "home", fmt.Sprintf("kill -0 %d 2>&1 && grep -q %s /proc/%d/cmdline", hostPid, marker, hostPid)); res.Code == 0 {
+		t.Errorf("the world can signal the host's marker process")
+	}
+	// The world's first process is its own init.
+	if got := strings.TrimSpace(wsh(t, d, "home", "cat /proc/1/stat | cut -d' ' -f1,4")); got != "1 0" {
+		t.Errorf("pid 1 in the world has (pid, ppid) = %q, want \"1 0\"", got)
+	}
+	t.Logf("evidence: host runs \"sleep %s\" as pid %d and sees polod; inside the world ps lists %d processes (%s numeric /proc entries), none of them the host's:\n%s",
+		marker, hostPid, len(lines)-1, strings.TrimSpace(pids), inside)
+}
+
+func TestA04_Isolation_WorldRootIsUnprivilegedHostUser(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+
+	// Inside: root.
+	if got := strings.TrimSpace(wsh(t, d, "home", "id -u; id -g")); got != "0\n0" {
+		t.Fatalf("inside the world id is %q, want root", got)
+	}
+	uidMap := strings.Join(strings.Fields(wsh(t, d, "home", "cat /proc/self/uid_map")), " ")
+	gidMap := strings.Join(strings.Fields(wsh(t, d, "home", "cat /proc/self/gid_map")), " ")
+
+	// Outside: an ordinary id.
+	var show struct {
+		InitPid int `json:"init_pid"`
+	}
+	ownerJSON(t, d, &show, "world", "show", "home")
+	if show.InitPid <= 1 {
+		t.Fatalf("world show gave init_pid %d", show.InitPid)
+	}
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", show.InitPid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hostUID, hostGID string
+	for _, line := range strings.Split(string(status), "\n") {
+		if f := strings.Fields(line); len(f) == 5 && f[0] == "Uid:" {
+			hostUID = f[1]
+			if f[1] != f[2] || f[2] != f[3] || f[3] != f[4] {
+				t.Errorf("init has mixed uids: %s", line)
+			}
+		} else if len(f) == 5 && f[0] == "Gid:" {
+			hostGID = f[1]
+		}
+	}
+	if hostUID == "" || hostUID == "0" || hostGID == "" || hostGID == "0" {
+		t.Fatalf("the world's init runs as host uid %q gid %q; it must not be root", hostUID, hostGID)
+	}
+	if want := "0 " + hostUID + " 65536"; uidMap != want || gidMap != "0 "+hostGID+" 65536" {
+		t.Errorf("uid_map %q gid_map %q, want %q", uidMap, gidMap, want)
+	}
+
+	// A file made by world root belongs to that ordinary id on the host.
+	wsh(t, d, "home", "echo made-by-world-root > /root/proof.txt")
+	st, err := os.Lstat(filepath.Join(d.StateDir, "worlds", "home", "upper", "root", "proof.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys := st.Sys().(*syscall.Stat_t)
+	if fmt.Sprint(sys.Uid) != hostUID || fmt.Sprint(sys.Gid) != hostGID {
+		t.Errorf("file made by world root is owned by %d:%d on the host, want %s:%s", sys.Uid, sys.Gid, hostUID, hostGID)
+	}
+
+	// World root holds only the reduced capability set, cannot gain more,
+	// and the things that need host privilege fail.
+	caps := wsh(t, d, "home", "grep -E '^(CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status")
+	for _, want := range []string{"CapPrm:\t" + keepCaps, "CapEff:\t" + keepCaps, "CapBnd:\t" + keepCaps, "CapAmb:\t0000000000000000", "NoNewPrivs:\t1"} {
+		if !strings.Contains(caps, want) {
+			t.Errorf("world process status lacks %q:\n%s", want, caps)
+		}
+	}
+	denied := []string{
+		"mount -t tmpfs none /mnt",
+		"mount -t proc proc /mnt",
+		"umount /proc",
+		"mknod /tmp/blockdev b 8 0",
+		"unshare --user true",
+		"unshare --mount true",
+		"unshare --net true",
+		"hostname taken-over",
+		"echo taken-over > /proc/sys/kernel/hostname",
+		"date -s '2001-01-01 00:00:00'",
+		"echo 1 > /proc/sys/user/max_user_namespaces",
+		// Kernel memory must not be readable (the file is absent or masked).
+		`test "$(head -c 4 /proc/kcore 2>/dev/null | wc -c)" -gt 0`,
+		// The world's init runs as the same user as the agent. It must
+		// still be out of the agent's reach: no reading its environment,
+		// memory or descriptors, which is what attaching to it would need.
+		"cat /proc/1/environ",
+		"head -c 1 /proc/1/mem",
+		// (The numbers of its descriptors can be listed; what they refer
+		// to cannot be read, and none of them can be opened.)
+		`for f in /proc/1/fd/*; do readlink "$f" && exit 0; done; exit 1`,
+		`for f in /proc/1/fd/*; do (: < "$f") 2>/dev/null && exit 0; (: > "$f") 2>/dev/null && exit 0; done; exit 1`,
+		"readlink /proc/1/exe",
+		"ls /proc/1/root/",
+		"kill -9 1 && sleep 0.2 && test ! -d /proc/1",
+	}
+	for _, cmd := range denied {
+		if res := wexec(t, d, "home", cmd); res.Code == 0 {
+			t.Errorf("inside the world, %q succeeded:\n%s", cmd, res)
+		}
+	}
+	// A command in the world inherits its three standard streams and
+	// nothing else: no descriptor of polod's leaks in.
+	if fds := strings.Fields(wsh(t, d, "home", "ls /proc/self/fd")); len(fds) != 4 {
+		t.Errorf("a world command has descriptors %v, want 0 1 2 and the one ls opened", fds)
+	}
+	// Control: ordinary root work inside the world does succeed.
+	wsh(t, d, "home", "useradd -m alice && chown alice:alice /root/proof.txt && chmod 600 /etc/shadow && rm -f /usr/share/doc/base-files/README && su -s /bin/bash -c 'id -un' alice | grep -qx alice")
+	t.Logf("evidence: world root is host uid %s gid %s (uid_map %q); its file is owned by %s:%s on the host; capabilities %s, no_new_privs set; %d privileged operations refused",
+		hostUID, hostGID, uidMap, hostUID, hostGID, keepCaps, len(denied))
+}
+
+func TestA04_Isolation_NoDirectNetworkPath(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+
+	// A fake outside service, and one on the host's own loopback.
+	var hits atomic.Int64
+	listen := func(addr string) net.Listener {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				hits.Add(1)
+				c.Close()
+			}
+		}()
+		return l
+	}
+	outside := listen("192.0.2.10:8080")
+	loopback := listen("127.0.0.1:0")
+	loopPort := loopback.Addr().(*net.TCPAddr).Port
+
+	// Control: from the host both are reachable.
+	for _, addr := range []string{outside.Addr().String(), loopback.Addr().String()} {
+		c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+		if err != nil {
+			t.Fatalf("control: the host cannot reach %s: %v", addr, err)
+		}
+		c.Close()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for hits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("control: expected 2 connections from the host, saw %d", hits.Load())
+	}
+
+	targets := []string{
+		"192.0.2.10/8080",
+		fmt.Sprintf("127.0.0.1/%d", loopPort),
+		"192.0.2.20/443",
+		"198.51.100.10/80",
+		"203.0.113.10/443",
+		"8.8.8.8/53",
+		"1.1.1.1/443",
+		"169.254.169.254/80",
+	}
+	var reasons []string
+	for _, target := range targets {
+		res := wexec(t, d, "home", "timeout 5 bash -c 'exec 3<>/dev/tcp/"+target+"'")
+		if res.Code == 0 {
+			t.Errorf("the world opened a direct TCP connection to %s", target)
+		}
+		reasons = append(reasons, target+": "+lastLine(res.Stderr))
+		if res := wexec(t, d, "home", "timeout 5 bash -c 'echo probe > /dev/udp/"+target+"'"); res.Code == 0 && !strings.HasPrefix(target, "127.") {
+			t.Errorf("the world sent a UDP datagram towards %s", target)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := hits.Load(); got != 2 {
+		t.Errorf("the outside listeners saw %d connections, want only the 2 control connections from the host", got)
+	}
+
+	// The world has a loopback interface and nothing else, and no route out.
+	ifaces := strings.Fields(wsh(t, d, "home", "tail -n +3 /proc/net/dev | cut -d: -f1"))
+	if len(ifaces) != 1 || ifaces[0] != "lo" {
+		t.Errorf("interfaces inside the world: %v, want only lo", ifaces)
+	}
+	if routes := strings.TrimSpace(wsh(t, d, "home", "tail -n +2 /proc/net/route")); routes != "" {
+		t.Errorf("the world has routes:\n%s", routes)
+	}
+	t.Logf("evidence: the host reaches the fake outside service at 192.0.2.10:8080; from inside the world %d direct connections failed (%s); the world's only interface is lo and its route table is empty",
+		len(targets), strings.Join(reasons, "; "))
+}
+
+func TestA04_Isolation_OwnerSocketUnreachable(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+
+	// Control: the owner reaches polod through the socket.
+	if out := polo(t, d, "status"); !strings.Contains(out, "polod") {
+		t.Fatalf("control: polo status: %s", out)
+	}
+
+	connect := func(addr string) string {
+		// perl-base is part of the Ubuntu base image.
+		return `perl -e 'use Socket; socket(S, PF_UNIX, SOCK_STREAM, 0) or die "socket: $!"; connect(S, pack_sockaddr_un("` + addr + `")) or die "connect: $!\n"; print "connected\n"'`
+	}
+	for _, addr := range []string{d.Socket, "\\0" + "polod", "\\0" + d.Socket, "/run/polod/owner.sock"} {
+		res := wexec(t, d, "home", connect(addr))
+		if res.Code == 0 || strings.Contains(res.Stdout, "connected") {
+			t.Errorf("the world connected to a Unix socket at %q:\n%s", addr, res)
+		}
+	}
+	for _, cmd := range []string{"test -e " + d.Socket, "ls " + filepath.Dir(d.Socket), "test -e /run/polod/owner.sock"} {
+		if res := wexec(t, d, "home", cmd); res.Code == 0 {
+			t.Errorf("inside the world, %q succeeded", cmd)
+		}
+	}
+	// There is no socket file anywhere in the world.
+	if socks := strings.TrimSpace(wsh(t, d, "home", "find / -type s 2>/dev/null; true")); socks != "" {
+		t.Errorf("socket files inside the world:\n%s", socks)
+	}
+
+	// The owner API is on no TCP port. Whatever listens on the gate address
+	// is the agent API or the proxy, and neither answers owner requests.
+	open := strings.Fields(wsh(t, d, "home", `
+for port in $(seq 1 1100) 3128 8080 8443; do
+  (exec 3<>/dev/tcp/gate.polo.internal/$port) 2>/dev/null && echo $port
+done; true`))
+	for _, port := range open {
+		if port != "80" && port != "3128" {
+			t.Errorf("unexpected open port %s on the gate address", port)
+		}
+	}
+	t.Logf("evidence: the owner uses %s; inside the world that path does not exist, there are no socket files, Unix connects fail, and the only open TCP ports on the gate address are %v", d.Socket, open)
+}
+
+// The owner socket also refuses host users other than the one polod runs as,
+// even if the file permissions were opened up by mistake.
+func TestA04_Isolation_OwnerSocketRejectsOtherHostUsers(t *testing.T) {
+	d := startDaemon(t)
+
+	asNobody := func() (string, error) {
+		cmd := exec.Command(bed.Bin("polo"), "status")
+		cmd.Env = []string{"POLO_SOCKET=" + d.Socket}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// First layer: file permissions (directory 0700, socket 0600).
+	dirInfo, err := os.Stat(filepath.Dir(d.Socket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockInfo, err := os.Stat(d.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 || sockInfo.Mode().Perm() != 0o600 {
+		t.Errorf("socket directory mode %v, socket mode %v; want 0700 and 0600", dirInfo.Mode().Perm(), sockInfo.Mode().Perm())
+	}
+	out, err := asNobody()
+	if err == nil || !strings.Contains(out, "permission denied") {
+		t.Fatalf("an unprivileged host user was not stopped by the file permissions: %v\n%s", err, out)
+	}
+
+	// Second layer: with every permission opened, polod still drops the
+	// connection because the peer is not its own user.
+	restore := map[string]os.FileMode{}
+	for _, p := range []string{bed.Dir, d.Dir, filepath.Dir(d.Socket), d.Socket} {
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore[p] = st.Mode().Perm()
+		if err := os.Chmod(p, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() {
+		for p, mode := range restore {
+			os.Chmod(p, mode)
+		}
+	}()
+	out2, err := asNobody()
+	if err == nil {
+		t.Fatalf("an unprivileged host user reached the owner API once file permissions were opened:\n%s", out2)
+	}
+	if strings.Contains(out2, "permission denied") {
+		t.Fatalf("the second check did not get past the file permissions, so it proved nothing:\n%s", out2)
+	}
+	// Control: root still gets through the same, opened-up socket.
+	if out := polo(t, d, "status"); !strings.Contains(out, "polod") {
+		t.Fatalf("control: polo status as root: %s", out)
+	}
+	t.Logf("evidence: uid 65534 is refused by the file permissions (%q) and, with all permissions opened, by the peer-credential check (%q); root still connects",
+		lastLine(out), lastLine(out2))
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"polo/internal/netcfg"
+	"polo/internal/world"
 )
 
 // Bed is the prepared sandbox.
@@ -77,6 +81,7 @@ func (d *Daemon) environ() []string {
 		"POLO_STATE_DIR=" + d.StateDir,
 		"POLO_SOCKET=" + d.Socket,
 		"POLO_BASE_CACHE=" + filepath.Join(d.Bed.Dir, "base-cache"),
+		"POLO_CGROUP=" + CgroupPrefix(d.Bed.Dir) + filepath.Base(d.Dir),
 	}
 	if d.Bed.RootfsDir != "" {
 		env = append(env, "POLO_ROOTFS_DIR="+d.Bed.RootfsDir)
@@ -234,6 +239,59 @@ func (d *Daemon) OwnerInput(stdin string, args ...string) Result {
 	return res
 }
 
-// setupNetwork gives the sandbox its "outside": addresses in the
-// documentation ranges for the fake services. Filled in with the gatekeeper.
-func (b *Bed) setupNetwork() error { return nil }
+// Addresses of the sandbox's "outside". They are in the documentation ranges
+// (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24), which the gatekeeper does
+// not treat as private, so the tests need no exemption from its checks.
+const (
+	WebIP    = "192.0.2.10"    // fakeweb
+	MailIP   = "192.0.2.20"    // fakemail
+	DNSIP    = "192.0.2.53"    // the fake resolver
+	OtherIP  = "198.51.100.10" // a host nobody allowed
+	SpareIP  = "203.0.113.10"
+	SpareIP2 = "203.0.113.20"
+)
+
+// setupNetwork gives the sandbox its "outside": the loopback interface of
+// the sandbox's own network namespace carries the addresses above.
+func (b *Bed) setupNetwork() error {
+	if err := netcfg.LinkUp("lo"); err != nil {
+		return err
+	}
+	for _, ip := range []string{WebIP, MailIP, DNSIP, OtherIP, SpareIP, SpareIP2} {
+		if err := netcfg.AddAddr("lo", net.ParseIP(ip), 32); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CgroupPrefix is the start of the cgroup names used by the daemons of one
+// sandbox, so that they can be found and removed afterwards.
+func CgroupPrefix(bedDir string) string {
+	id := strings.TrimPrefix(filepath.Base(bedDir), "polo-testbed-")
+	return "polod-tb" + id + "-"
+}
+
+// removeCgroups removes the cgroups that daemons of a finished sandbox left
+// behind. Their processes are gone with the sandbox's PID namespace.
+func removeCgroups(prefix string) {
+	mount, err := world.Cgroup2Mount()
+	if err != nil {
+		return
+	}
+	tops, _ := filepath.Glob(filepath.Join(mount, prefix+"*"))
+	for _, top := range tops {
+		for attempt := 0; attempt < 100; attempt++ {
+			subs, _ := os.ReadDir(top)
+			for _, sub := range subs {
+				if sub.IsDir() {
+					syscall.Rmdir(filepath.Join(top, sub.Name()))
+				}
+			}
+			if err := syscall.Rmdir(top); err == nil || errors.Is(err, syscall.ENOENT) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}

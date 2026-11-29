@@ -146,11 +146,15 @@ namespaces**, plus a cgroup namespace.
 
 - **User namespace.** Id 0 inside maps to a high unprivileged id on the host
   (2 000 000 and up). World root has no capability over anything the host
-  owns.
+  owns. The init itself takes two steps: it is started with host root's user
+  id but, being in a new user namespace, without any capability outside it,
+  and uses that id only to walk the root-only directories that lead to its
+  root filesystem; then it switches to id 0 inside (2 000 000 outside) and
+  drops host root's groups, before anything else happens.
 - **Mount namespace and `pivot_root`.** The init makes its mount tree private,
   mounts `/proc`, a small `/dev` and `/run` inside the world root, calls
   `pivot_root` and detaches the old root. The host filesystem is then
-  unreachable by any path. The root overlay is mounted `nodev`.
+  unreachable by any path. The root overlay is mounted `nodev` and `nosuid`.
 - **PID namespace.** The world sees only its own processes. Stopping a world
   kills its init, and the kernel then kills every process in the namespace.
 - **Network namespace.** It contains a loopback interface and nothing else: no
@@ -175,23 +179,32 @@ every process in a world is created inside the world. The init is treated as
 part of the world: `polod` believes nothing it says beyond exit statuses of the
 world's own commands.
 
+Whenever `polod` itself reads or writes inside a world's file tree (to hash
+it, or to apply a merge), it does so through a directory handle that refuses
+to leave the tree (`os.Root`), and with the world frozen or stopped. A
+symbolic link planted by a world resolves against the host's root when a host
+process follows it; `polod` never follows one.
+
 **What namespace mode is not.** The kernel is shared. A kernel bug that a world
-can reach is a host compromise. There is no system-call filter in this slice.
-Global information such as kernel version, load and memory totals is visible
-through `/proc`. Namespace mode is a development boundary; see
-`docs/THREAT_MODEL.md`.
+can reach is a host compromise. There is no system-call filter in this slice
+and there are no resource limits. Global information such as kernel version,
+load and memory totals is visible through `/proc`, and the host paths of a
+world's layers are visible in its mount table. Namespace mode is a development
+boundary; see `docs/THREAT_MODEL.md`.
 
 ### 4.4 Checkpoint, rollback, fork, diff, merge, discard
 
 - **Checkpoint** freezes the world's processes (cgroup freezer), copies the
-  writable layer into an immutable snapshot, and thaws them. The snapshot
-  stores the world's taint labels and the position in the record at that
-  moment. **Process memory is not checkpointed in this slice.**
+  writable layer into an immutable snapshot (with its whiteouts and opaque
+  markers), and thaws them. The checkpoint stores the hash of the world's
+  whole file tree, the world's taint labels and the position in the record at
+  that moment. **Process memory is not checkpointed in this slice.**
 - **Rollback** stops the world (its processes hold state from the future),
   replaces the writable layer with the snapshot, restores the labels stored
   with the checkpoint, undoes outside effects as far as they can be undone
   (section 9), and writes the result to the record. The file tree after
-  rollback hashes to the same value as at the checkpoint.
+  rollback hashes to the same value as at the checkpoint; `polod` checks this
+  itself and records both hashes.
 - **Fork** creates a new world whose lower layers are the parent's layers at a
   checkpoint. The parent and the fork share those layers read-only; each has
   its own writable layer. Fork changes are invisible to the parent.

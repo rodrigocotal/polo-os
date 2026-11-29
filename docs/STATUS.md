@@ -19,7 +19,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 |---|---|
 | M0 Repository | done |
 | M1 Record | done |
-| M2 Worlds | not started |
+| M2 Worlds | done |
 | M3 Gatekeeper | not started |
 | M4 Vault and surrogates | not started |
 | M5 Approvals and grants | not started |
@@ -83,6 +83,53 @@ M8.
 can read the signing key, and rolling the record and its head back together
 is only visible to someone who kept a later head.
 
+### M2 Worlds
+
+**Built.**
+
+- `internal/rootfs`: unpacks the pinned Ubuntu Base 24.04.5 tarball once,
+  after checking its SHA-256 against the compiled-in pin, with every user and
+  group id shifted into the range a world's user namespace maps.
+- `internal/worldinit`: the first process of a world. `polod` re-executes
+  itself in new user, mount, PID, UTS, IPC, network and cgroup namespaces. The
+  init builds `/proc`, a small `/dev` and `/run`, calls `pivot_root`, forbids
+  new namespaces, drops the capability bounding set to twelve capabilities,
+  sets `no_new_privs`, makes itself non-dumpable, and then starts commands on
+  request, so that every process of a world is created inside it.
+- `internal/world`: the world manager. Create, start, stop, exec, checkpoint
+  (the world is frozen through its cgroup while its writable layer is
+  copied), rollback (the tree hash after rollback is compared with the hash
+  stored at the checkpoint and both are recorded), fork (a new world on the
+  parent's layers at a checkpoint), diff, merge (refused on conflict, with the
+  paths listed, and nothing applied), discard.
+- Root inside a world is host id 2000000. The world's network namespace has a
+  loopback interface and nothing else; `polod` adds the gate address from the
+  outside. The world's init and all its processes die with `polod`.
+- `internal/netcfg`: loopback up, add an address, run a function in another
+  network namespace, with system calls only.
+- Host-side access to a world's files (tree hash, merge) goes through
+  `os.Root`, so a symbolic link planted by a world cannot redirect a write or
+  a read of `polod` to a host path.
+- `polo world create|list|show|start|stop|exec|checkpoint|rollback|fork|diff|merge|discard|hash`.
+- Acceptance tests A4 (isolation), A5 (rollback) and A6 (forks), each with
+  positive controls, plus tests for a killed `polod` and a restarted one.
+
+**Cut, and why.**
+
+- **Process memory is not checkpointed.** A rollback stops the world's
+  processes and starts the world again. (Out of scope for this slice.)
+- A checkpoint is a full copy of the writable layer, not an increment, and a
+  world keeps at most 64. Good enough to prove rollback; continuous
+  checkpoints need block-level snapshots (see `docs/ROADMAP.md`).
+- Merge carries file content, type, owner, mode and (for regular files) time.
+  It does not carry extended attributes or hard-link identity.
+- No system-call filter and no CPU, memory or disk limits. Namespace mode is
+  a development boundary; the brief asks for namespaces, `pivot_root` and a
+  reduced capability set, and that is what there is.
+- All worlds share one host id range. Worlds are separated from each other by
+  their namespaces.
+- Worlds stay stopped after a restart of `polod` until the owner starts them.
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -92,7 +139,10 @@ is only visible to someone who kept a later head.
 | A1 Repository | PASS |
 | A2 Build | PASS |
 | A3 Record | PASS |
-| A4 to A15 | no tests yet |
+| A4 Isolation | PASS |
+| A5 Rollback | PASS |
+| A6 Forks | PASS |
+| A7 to A15 | no tests yet |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |
 
 ## Delegation

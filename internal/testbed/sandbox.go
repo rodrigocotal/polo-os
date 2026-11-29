@@ -52,8 +52,10 @@ func Run(opts Options) int {
 		return 1
 	}
 	// The tmpfs lives in the child's mount namespace; what is left here
-	// afterwards is the empty mount point.
+	// afterwards is the empty mount point, and the (empty) cgroups of the
+	// daemons that ran inside.
 	defer os.Remove(dir)
+	defer removeCgroups(CgroupPrefix(dir))
 
 	// The child must die with us, and "us" for PR_SET_PDEATHSIG is the
 	// thread that forks, so stay on this thread until the child is done.
@@ -130,6 +132,11 @@ func setupInside() (*Bed, error) {
 func BuildBinaries(repoRoot string) (string, error) {
 	out, err := os.MkdirTemp("", "polo-testbed-bin-")
 	if err != nil {
+		return "", err
+	}
+	// Readable by everyone: the binaries hold no secrets, and one test runs
+	// the owner's tool as an unprivileged user.
+	if err := os.Chmod(out, 0o755); err != nil {
 		return "", err
 	}
 	cmd := exec.Command("go", "build", "-trimpath", "-o", out+string(filepath.Separator), "./cmd/...")
