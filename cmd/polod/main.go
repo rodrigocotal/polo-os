@@ -1,12 +1,24 @@
 // Command polod is the PoloOS daemon. It runs as root on the host and holds
 // everything a world must never reach: the world manager, the gatekeeper,
 // the vault, approvals and grants, the outbox, the journal and the record.
+//
+// Configuration comes from the environment:
+//
+//	POLO_STATE_DIR   where polod keeps its state (default /var/lib/polod)
+//	POLO_SOCKET      the owner socket (default /run/polod/owner.sock)
+//	POLO_ROOTFS_DIR  where the pinned base image tarballs are
+//	POLO_BASE_CACHE  where unpacked base images are kept (default: in the state directory)
+//	POLO_ISOLATION   "namespace" (default) or "microvm"
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
+	"polo/internal/daemon"
 	"polo/internal/version"
 )
 
@@ -16,8 +28,19 @@ func main() {
 		case "version", "--version", "-version":
 			fmt.Println("polod", version.String())
 			return
+		case "help", "--help", "-h":
+			fmt.Println("usage: polod            run the daemon (configured by POLO_ environment variables)")
+			fmt.Println("       polod version")
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "polod: unknown argument %q\n", os.Args[1])
+			os.Exit(2)
 		}
 	}
-	fmt.Fprintln(os.Stderr, "polod: the daemon is built up milestone by milestone; see docs/STATUS.md")
-	os.Exit(2)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := daemon.Run(ctx, daemon.ConfigFromEnv(), os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, "polod:", err)
+		os.Exit(1)
+	}
 }

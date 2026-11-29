@@ -18,7 +18,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | Milestone | State |
 |---|---|
 | M0 Repository | done |
-| M1 Record | not started |
+| M1 Record | done |
 | M2 Worlds | not started |
 | M3 Gatekeeper | not started |
 | M4 Vault and surrogates | not started |
@@ -47,6 +47,42 @@ a test that the working name appears only in its five permitted forms.
 **Cut.** Nothing. `make demo` exists as a target but has nothing to run until
 M8.
 
+### M1 Record
+
+**Built.**
+
+- `internal/canon`: the canonical JSON encoding that is hashed and signed
+  (sorted keys, minimal escaping, integers only).
+- `internal/record`: the append-only JSON Lines log. Each entry carries seq,
+  time, type, world, payload, the previous entry's hash and its own SHA-256
+  hash over the canonical encoding. Every append is followed by a new signed
+  head (Ed25519) that replaces `head.json`, so the head always covers the
+  last entry. The key is created on first start and kept in a root-only file.
+- The verifier names the first bad entry by position, detects entries removed
+  after the signed head, an unsigned tail, a missing head and a wrong key.
+  A unit test flips every single bit of a record file and checks that each
+  flip is caught and attributed to the right entry.
+- `polod` refuses to start on a record that does not verify. The one accepted
+  trace of an unclean stop (a single entry whose head was not yet signed, or
+  a torn final line) is kept or cut and then recorded as `record.recover`.
+- A guard against secrets: the vault registers real secret values with the
+  record, and an entry whose payload would contain one is written with a
+  redaction notice instead.
+- The `polod` daemon skeleton (state directory, single-instance lock, owner
+  socket with a peer-credential check) and the `polo` commands `status`,
+  `log verify`, `log export`, `log note`, `log tail` and `log pubkey`.
+  `polo log verify` runs the verification in the `polo` process, on a
+  consistent copy, and works offline on an export.
+- `internal/testbed`: the sandbox (fresh mount, network, PID, IPC and UTS
+  namespaces, state on tmpfs) that the acceptance tests and the demo run in.
+- The fake services `fakemail` and `fakeweb` (see Delegation). They are test
+  fixtures for later milestones.
+
+**Cut.** Nothing from the brief. Two limits are stated in
+`docs/THREAT_MODEL.md` rather than solved: an attacker with root on the host
+can read the signing key, and rolling the record and its head back together
+is only visible to someone who kept a later head.
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -55,12 +91,20 @@ M8.
 |---|---|
 | A1 Repository | PASS |
 | A2 Build | PASS |
-| A3 to A15 | no tests yet |
+| A3 Record | PASS |
+| A4 to A15 | no tests yet |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |
 
 ## Delegation
 
 One line for each subagent or workflow stage that was started, with the task,
-the model asked for, and why.
+the model asked for, and why. The main session wrote everything else itself,
+including all code on a trust boundary.
 
-none
+- **M1, fake services.** Task: build `fakemail`, `fakeweb` and their shared
+  request-log package (`cmd/fakemail`, `cmd/fakeweb`, `internal/fakesvc`) with
+  unit tests, to a written specification. Model asked for: `sonnet`. Why:
+  routine implementation of test fixtures to a clear specification; the code
+  is on no trust boundary. The main session read the result before committing
+  it and changed the request log so that an entry is on disk before the
+  response is sent.

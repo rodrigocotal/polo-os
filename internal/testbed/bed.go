@@ -1,0 +1,239 @@
+package testbed
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Bed is the prepared sandbox.
+type Bed struct {
+	Dir       string // tmpfs that holds all state of this run
+	BinDir    string // built binaries
+	RootfsDir string // directory with the pinned base image tarball
+
+	mu  sync.Mutex
+	seq int
+}
+
+// Bin returns the path of a built binary.
+func (b *Bed) Bin(name string) string { return filepath.Join(b.BinDir, name) }
+
+// NewDir creates a fresh directory on the bed's tmpfs.
+func (b *Bed) NewDir(prefix string) (string, error) {
+	b.mu.Lock()
+	b.seq++
+	n := b.seq
+	b.mu.Unlock()
+	dir := filepath.Join(b.Dir, fmt.Sprintf("%s%d", prefix, n))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// Daemon is one polod instance with its own state directory and owner socket.
+type Daemon struct {
+	Bed      *Bed
+	Dir      string
+	StateDir string
+	Socket   string
+	LogPath  string
+	// Env is added to polod's environment (KEY=value).
+	Env []string
+
+	cmd  *exec.Cmd
+	done chan struct{}
+	logf *os.File
+}
+
+// NewDaemon allocates directories for a polod instance. It is not started.
+func (b *Bed) NewDaemon() (*Daemon, error) {
+	dir, err := b.NewDir("d")
+	if err != nil {
+		return nil, err
+	}
+	d := &Daemon{
+		Bed:      b,
+		Dir:      dir,
+		StateDir: filepath.Join(dir, "state"),
+		Socket:   filepath.Join(dir, "run", "owner.sock"),
+		LogPath:  filepath.Join(dir, "polod.log"),
+	}
+	return d, nil
+}
+
+func (d *Daemon) environ() []string {
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + d.Dir,
+		"POLO_STATE_DIR=" + d.StateDir,
+		"POLO_SOCKET=" + d.Socket,
+		"POLO_BASE_CACHE=" + filepath.Join(d.Bed.Dir, "base-cache"),
+	}
+	if d.Bed.RootfsDir != "" {
+		env = append(env, "POLO_ROOTFS_DIR="+d.Bed.RootfsDir)
+	}
+	return append(env, d.Env...)
+}
+
+// Start launches polod and waits until the owner socket answers.
+func (d *Daemon) Start() error {
+	if d.cmd != nil {
+		return errors.New("daemon already started")
+	}
+	logf, err := os.OpenFile(d.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(d.Bed.Bin("polod"))
+	cmd.Env = d.environ()
+	cmd.Stdout, cmd.Stderr = logf, logf
+	if err := cmd.Start(); err != nil {
+		logf.Close()
+		return err
+	}
+	d.cmd, d.logf, d.done = cmd, logf, make(chan struct{})
+	go func(done chan struct{}) {
+		cmd.Wait()
+		close(done)
+	}(d.done)
+
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		select {
+		case <-d.done:
+			d.cleanup()
+			return fmt.Errorf("polod exited during start; log:\n%s", d.Log())
+		default:
+		}
+		if res := d.Polo("status"); res.Code == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			d.Kill()
+			return fmt.Errorf("polod did not become ready; log:\n%s", d.Log())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (d *Daemon) cleanup() {
+	if d.logf != nil {
+		d.logf.Close()
+	}
+	d.cmd, d.logf, d.done = nil, nil, nil
+}
+
+// Running reports whether the polod process is alive.
+func (d *Daemon) Running() bool {
+	if d.cmd == nil {
+		return false
+	}
+	select {
+	case <-d.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// Pid returns the process id of polod, or 0.
+func (d *Daemon) Pid() int {
+	if d.cmd == nil || d.cmd.Process == nil {
+		return 0
+	}
+	return d.cmd.Process.Pid
+}
+
+// Stop asks polod to shut down cleanly and waits for it.
+func (d *Daemon) Stop() error {
+	if d.cmd == nil {
+		return nil
+	}
+	d.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-d.done:
+	case <-time.After(30 * time.Second):
+		d.cmd.Process.Kill()
+		<-d.done
+		d.cleanup()
+		return errors.New("polod did not stop within 30s and was killed")
+	}
+	d.cleanup()
+	return nil
+}
+
+// Kill ends polod abruptly, as a crash would.
+func (d *Daemon) Kill() error {
+	if d.cmd == nil {
+		return nil
+	}
+	d.cmd.Process.Kill()
+	<-d.done
+	d.cleanup()
+	return nil
+}
+
+// Log returns what polod has written to its log so far.
+func (d *Daemon) Log() string {
+	data, _ := os.ReadFile(d.LogPath)
+	return string(data)
+}
+
+// Result is the outcome of one polo command.
+type Result struct {
+	Args   []string
+	Stdout string
+	Stderr string
+	Code   int
+}
+
+func (r Result) String() string {
+	return fmt.Sprintf("polo %s -> exit %d\nstdout:\n%s\nstderr:\n%s", strings.Join(r.Args, " "), r.Code, r.Stdout, r.Stderr)
+}
+
+// Polo runs the owner's tool against this daemon.
+func (d *Daemon) Polo(args ...string) Result {
+	return d.PoloInput("", args...)
+}
+
+// PoloInput runs the owner's tool with the given standard input.
+func (d *Daemon) PoloInput(stdin string, args ...string) Result {
+	cmd := exec.Command(d.Bed.Bin("polo"), args...)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + d.Dir,
+		"POLO_STATE_DIR=" + d.StateDir,
+		"POLO_SOCKET=" + d.Socket,
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	res := Result{Args: args}
+	err := cmd.Run()
+	res.Stdout, res.Stderr = stdout.String(), stderr.String()
+	if err != nil {
+		res.Code = -1
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			res.Code = ee.ExitCode()
+		} else {
+			res.Stderr += "\n" + err.Error()
+		}
+	}
+	return res
+}
+
+// setupNetwork gives the sandbox its "outside": addresses in the
+// documentation ranges for the fake services. Filled in with the gatekeeper.
+func (b *Bed) setupNetwork() error { return nil }

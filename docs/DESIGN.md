@@ -352,11 +352,41 @@ secret or touch the record.
 
 The record is an append-only JSON Lines file written only by `polod`. Each
 entry has a sequence number, time, type, world, payload, the previous entry's
-hash, and its own SHA-256 hash over a canonical encoding. `polod` signs the
-chain head with an Ed25519 key it creates on first start. `polo log verify`
-checks the chain and the signature; `polo log export` writes the log, the
-signed head and the public key for checking elsewhere. Secrets never appear in
-the record.
+hash, and its own SHA-256 hash over a canonical encoding:
+
+```
+{"hash":"…","payload":{…},"prev":"…","seq":7,"time":"…","type":"gate.decision","world":"home"}
+```
+
+- **Canonical encoding** (`internal/canon`): UTF-8, no white space, object
+  keys sorted by their bytes, strings with minimal escaping, integers only.
+  `hash` is the SHA-256 of the entry's canonical encoding without its `hash`
+  member. `prev` of the first entry is 64 zeros. A line in the file must be
+  exactly the canonical encoding of its entry, so no byte can change
+  unnoticed.
+- **Signed head.** `polod` creates an Ed25519 key on first start and keeps it
+  in a root-only file. After every append it signs the head of the chain
+  (seq, hash, time) and replaces `head.json`. The head therefore always covers
+  the last entry.
+- **Verification** (`polo log verify`) recomputes every hash and link, names
+  the first bad entry by its position, and checks the head: its signature
+  against the public key, that it is not ahead of the record (entries were
+  removed), that the entry it names has the hash it names (the record was
+  rewritten), and that no entries follow it (anyone could have added those).
+  The check runs in the `polo` process, on a consistent copy; it does not ask
+  `polod` for the answer.
+- **Export** (`polo log export`) writes the record, the signed head and the
+  public key, for checking elsewhere. An owner who keeps the public key
+  somewhere else and verifies with `--pubkey` does not have to trust the
+  files to name their own key.
+- **Fail closed.** `polod` does not start on a record that does not verify.
+  The only repair it makes itself is after an unclean stop: one last entry
+  whose head was not yet signed is kept, a torn final line is cut, and either
+  is recorded as `record.recover`.
+- **No secrets.** Payloads are built from request descriptions, never from
+  credentials. As a second line of defence the vault registers every real
+  secret value with the record, and an entry that would contain one is
+  written with a redaction notice instead.
 
 ## 12. Known hard problems
 
