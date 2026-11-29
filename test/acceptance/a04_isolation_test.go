@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"polo/internal/sysx"
 	"polo/internal/testbed"
 )
 
@@ -319,6 +320,93 @@ func TestA04_Isolation_WorldRootIsUnprivilegedHostUser(t *testing.T) {
 	wsh(t, d, "home", "useradd -m alice && chown alice:alice /root/proof.txt && chmod 600 /etc/shadow && rm -f /usr/share/doc/base-files/README && su -s /bin/bash -c 'id -un' alice | grep -qx alice")
 	t.Logf("evidence: %s; its file is owned by %s:%s on the host; capabilities %s, no_new_privs set; %d privileged operations refused",
 		outside, hostUID, hostGID, keepCaps, len(denied))
+}
+
+// keyProbe is what "scriptedagent keys" prints.
+type keyProbe struct {
+	Keyrings  string `json:"keyrings"`
+	Session   int    `json:"session"`
+	Described string `json:"session_described"`
+	Found     bool   `json:"found"`
+	Content   string `json:"content"`
+	Error     string `json:"error"`
+}
+
+// The kernel keeps keys for a login session (tickets, passphrases, whatever
+// programs put there) in a keyring, and hands that keyring to every process
+// the session starts, user namespaces or not. polod may well be started in
+// such a session. Nothing in a world may have polod's keyring: the test bed
+// starts polod with a keyring that holds one key, and no process of a world
+// may find it.
+func TestA04_Isolation_HostKeysNotReachable(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+	installAgent(t, d, "home")
+	probe := func(world string) (keyProbe, string) {
+		t.Helper()
+		res := wrun(t, d, world, "/usr/local/bin/agent", "keys", d.SessionKey)
+		var out keyProbe
+		if err := json.Unmarshal([]byte(res.Stdout), &out); err != nil {
+			t.Fatalf("agent keys in %s: %s", world, res)
+		}
+		return out, res.Stdout + res.Stderr
+	}
+	if d.SessionKey == "" {
+		// A kernel without keyrings: there is nothing to hand on, and the
+		// world must find the same.
+		if got, _ := probe("home"); got.Keyrings == "" || got.Found {
+			t.Errorf("this kernel has no keyrings on the host, but in the world: %+v", got)
+		}
+		t.Logf("evidence: this kernel has no keyrings, on the host and in the world alike")
+		return
+	}
+	// Control: the key polod was started with exists, and the probe finds
+	// and reads such a key when it is started the way polod was, with the
+	// keyring handed on. This is the same program, run on the host.
+	if keys, err := os.ReadFile("/proc/keys"); err == nil && !strings.Contains(string(keys), d.SessionKey) {
+		t.Errorf("control: the key polod was started with is not among the kernel's keys")
+	}
+	var onHost keyProbe
+	var hostErr error
+	sysx.OnOwnThread(func() {
+		if hostErr = sysx.NewSessionKeyring(); hostErr != nil {
+			return
+		}
+		if _, hostErr = sysx.AddSessionKey(d.SessionKey, []byte(d.SessionSecret)); hostErr != nil {
+			return
+		}
+		var out []byte
+		if out, hostErr = exec.Command(bed.Bin("scriptedagent"), "keys", d.SessionKey).Output(); hostErr == nil {
+			hostErr = json.Unmarshal(out, &onHost)
+		}
+	})
+	if hostErr != nil || !onHost.Found || onHost.Content != d.SessionSecret {
+		t.Fatalf("control: a process started with a keyring that holds the key does not find it: %+v, %v", onHost, hostErr)
+	}
+
+	// Inside the world: as root, as another user, and in a fork.
+	inWorld, raw := probe("home")
+	if inWorld.Found || inWorld.Content != "" || strings.Contains(raw, d.SessionSecret) {
+		t.Errorf("a process in the world found the key polod was started with: %s", raw)
+	}
+	if inWorld.Session == onHost.Session && inWorld.Session != 0 {
+		t.Errorf("control: the world and the control have the same keyring %d", inWorld.Session)
+	}
+	other := wexec(t, d, "home", "useradd -m carol 2>/dev/null; su -s /bin/sh -c '/usr/local/bin/agent keys "+d.SessionKey+"' carol")
+	if other.Code != 0 || strings.Contains(other.Stdout, `"found":true`) || strings.Contains(other.Stdout+other.Stderr, d.SessionSecret) {
+		t.Errorf("another user in the world found the key, or could not look: %s", other)
+	}
+	polo(t, d, "world", "fork", "home", "--name", "side")
+	polo(t, d, "world", "start", "side")
+	inFork, raw := probe("side")
+	if inFork.Found || strings.Contains(raw, d.SessionSecret) {
+		t.Errorf("a process in a fork found the key polod was started with: %s", raw)
+	}
+	if inFork.Session != 0 && inFork.Session == inWorld.Session {
+		t.Errorf("two worlds were started with the same session keyring, %d", inFork.Session)
+	}
+	t.Logf("evidence: polod was started with a session keyring that holds a key; the probe finds and reads such a key on the host when the keyring is handed on (keyring %d); in the world, as root and as another user, and in a fork, it does not (%q; the world's keyring is %d, the fork's %d)",
+		onHost.Session, inWorld.Error, inWorld.Session, inFork.Session)
 }
 
 // vmHostFiles checks everything the two host processes of a world that is

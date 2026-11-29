@@ -2,6 +2,8 @@ package testbed
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"polo/internal/netcfg"
+	"polo/internal/sysx"
 	"polo/internal/world"
 )
 
@@ -105,6 +108,12 @@ type Daemon struct {
 	LogPath  string
 	// Env is added to polod's environment (KEY=value).
 	Env []string
+	// SessionKey and SessionSecret are a key polod is started with: it gets
+	// a session keyring of its own, as a login session would give it, that
+	// holds one key of type "user" with this name and this content. Nothing
+	// inside a world may be able to find that key. Both are empty on a
+	// kernel without keyrings.
+	SessionKey, SessionSecret string
 
 	cmd  *exec.Cmd
 	done chan struct{}
@@ -124,6 +133,12 @@ func (b *Bed) NewDaemon() (*Daemon, error) {
 		Socket:   filepath.Join(dir, "run", "owner.sock"),
 		LogPath:  filepath.Join(dir, "polod.log"),
 	}
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return nil, err
+	}
+	d.SessionKey = "polo-testbed-key-" + hex.EncodeToString(random[:8])
+	d.SessionSecret = "host-key-" + hex.EncodeToString(random[8:])
 	return d, nil
 }
 
@@ -162,7 +177,26 @@ func (d *Daemon) Start() error {
 	cmd := exec.Command(d.Bed.Bin("polod"))
 	cmd.Env = d.environ()
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
+	// polod is started from a thread that has a new session keyring with
+	// one key in it, so polod has that keyring. The thread ends here; the
+	// keyring lives as long as polod and what polod starts keep it.
+	sysx.OnOwnThread(func() {
+		switch err = sysx.NewSessionKeyring(); {
+		case errors.Is(err, syscall.ENOSYS):
+			// No keyrings in this kernel: nothing to be started with.
+			d.SessionKey, d.SessionSecret = "", ""
+		case err != nil:
+			err = fmt.Errorf("a session keyring for polod: %w", err)
+			return
+		default:
+			if _, err = sysx.AddSessionKey(d.SessionKey, []byte(d.SessionSecret)); err != nil {
+				err = fmt.Errorf("a key for polod's session keyring: %w", err)
+				return
+			}
+		}
+		err = cmd.Start()
+	})
+	if err != nil {
 		logf.Close()
 		return err
 	}

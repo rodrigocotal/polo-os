@@ -238,6 +238,19 @@ func bindReadOnly(src, dst string, executable bool) error {
 	return nil
 }
 
+// listenUnix makes a Unix socket that listens at path, and returns it. It
+// is for a socket that is handed to a process of a world.
+func listenUnix(path string) (*os.File, error) {
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	l.SetUnlinkOnClose(false)
+	file, err := l.File()
+	l.Close()
+	return file, err
+}
+
 // kvmDevice returns the device number of the host's /dev/kvm.
 func kvmDevice() (uint64, error) {
 	var st syscall.Stat_t
@@ -347,15 +360,8 @@ func (w *World) buildJail(kvm uint64) (runDir, fsListener *os.File, err error) {
 	// Named through the descriptor: a socket address has room for 107
 	// bytes, and the state directory's path can be longer than that.
 	sockPath := fmt.Sprintf("/proc/self/fd/%d/%s", fsDir.Fd(), filepath.Base(jailFSSocket))
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
-	if err != nil {
+	if fsListener, err = listenUnix(sockPath); err != nil {
 		return nil, nil, fmt.Errorf("file server socket: %w", err)
-	}
-	l.SetUnlinkOnClose(false)
-	fsListener, err = l.File()
-	l.Close()
-	if err != nil {
-		return nil, nil, err
 	}
 	sock := filepath.Join(dir, jailFSSocket)
 	if err := os.Chown(sock, VMMID, VMMID); err != nil {

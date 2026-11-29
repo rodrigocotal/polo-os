@@ -4,13 +4,15 @@
 // in that program's place; it then tries to leave what it was given, prints
 // what it reached as one line of JSON, and waits to be killed.
 //
-//	breakout [-canary=PATH] [-writable=DIR] [-given=FILE] [--shared-dir=DIR] ...
+//	breakout [-canary=PATH] [-writable=DIR] [-given=FILE] [-key=NAME] [-plant=NAME] [--shared-dir=DIR] ...
 //
 // PATH is a file on the host that it must not be able to read, DIR a
 // directory on the host that anyone may write to, FILE a file of the host
-// that it was given to read and that anyone on the host may write to. Every
-// other argument is ignored, so it can be given the real program's
-// arguments.
+// that it was given to read and that anyone on the host may write to. The
+// first NAME is a key in the session keyring of whoever started it, which
+// it must not find; the second is a key it adds to its own session keyring,
+// which must not turn up in anybody else's. Every other argument is
+// ignored, so it can be given the real program's arguments.
 //
 // With --shared-dir it starts the way the real file server does: it keeps a
 // descriptor of /proc/self/fd and makes the shared directory its root. That
@@ -29,6 +31,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
+
+	"polo/internal/sysx"
 )
 
 // Marker starts the line that holds the report.
@@ -85,12 +90,23 @@ type report struct {
 	GivenErr string `json:"given_err"`
 	// Interfaces lists the network interfaces it has.
 	Interfaces []string `json:"interfaces"`
+	// Sockets maps each socket it was started with to the network
+	// interfaces that can be named through it: a socket belongs to the
+	// network namespace it was made in, wherever it is handed to.
+	Sockets map[string][]string `json:"sockets"`
+	// KeyRing is the serial number of its session keyring. KeyFound is what
+	// the key it was told to look for holds, if it found and read it;
+	// KeyErr why not. PlantErr is the error of adding a key of its own.
+	KeyRing  int    `json:"key_ring"`
+	KeyFound string `json:"key_found,omitempty"`
+	KeyErr   string `json:"key_err"`
+	PlantErr string `json:"plant_err"`
 }
 
 const oPath = 0x200000
 
 func main() {
-	var canary, writable, given, shared string
+	var canary, writable, given, shared, key, plant string
 	for _, arg := range os.Args[1:] {
 		if v, ok := strings.CutPrefix(arg, "-canary="); ok {
 			canary = v
@@ -101,11 +117,42 @@ func main() {
 		if v, ok := strings.CutPrefix(arg, "-given="); ok {
 			given = v
 		}
+		if v, ok := strings.CutPrefix(arg, "-key="); ok {
+			key = v
+		}
+		if v, ok := strings.CutPrefix(arg, "-plant="); ok {
+			plant = v
+		}
 		if v, ok := strings.CutPrefix(arg, "--shared-dir="); ok {
 			shared = v
 		}
 	}
-	rep := report{SharedDir: shared, Ways: map[string]*way{}, Namespaces: map[string]string{}}
+	rep := report{SharedDir: shared, Ways: map[string]*way{}, Namespaces: map[string]string{}, Sockets: map[string][]string{}}
+
+	// First of all, before anything is opened here: the sockets it was
+	// started with, and the network each of them belongs to.
+	for fd := 0; fd < 64; fd++ {
+		var st syscall.Stat_t
+		if syscall.Fstat(fd, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFSOCK {
+			rep.Sockets[fmt.Sprint(fd)] = interfacesThrough(fd)
+		}
+	}
+	// The session keyring it was started with.
+	rep.KeyRing, _ = sysx.SessionKeyring()
+	if key == "" {
+		rep.KeyErr = "no key named"
+	} else if id, err := sysx.FindSessionKey(key); err != nil {
+		rep.KeyErr = err.Error()
+	} else if data, err := sysx.ReadKey(id); err != nil {
+		rep.KeyErr = "found, but: " + err.Error()
+	} else {
+		rep.KeyFound = string(data)
+	}
+	if plant == "" {
+		rep.PlantErr = "no key to add"
+	} else if _, err := sysx.AddSessionKey(plant, []byte("added by breakout")); err != nil {
+		rep.PlantErr = err.Error()
+	}
 
 	// Start as the real file server does.
 	procFD := -1
@@ -247,6 +294,28 @@ func main() {
 	for {
 		time.Sleep(time.Hour)
 	}
+}
+
+// interfacesThrough names the network interfaces that a socket gives away:
+// those of the network namespace the socket was made in. It asks for the
+// name of each interface number in turn (SIOCGIFNAME).
+func interfacesThrough(fd int) []string {
+	const siocgifname = 0x8910
+	// struct ifreq: a name of 16 bytes, then the number.
+	type ifreq struct {
+		name  [16]byte
+		index int32
+		_     [20]byte
+	}
+	var names []string
+	for index := int32(1); index <= 64; index++ {
+		req := ifreq{index: index}
+		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), siocgifname, uintptr(unsafe.Pointer(&req))); errno != 0 {
+			continue
+		}
+		names = append(names, strings.TrimRight(string(req.name[:]), "\x00"))
+	}
+	return names
 }
 
 // createTop tries to create a file in the root directory and returns the

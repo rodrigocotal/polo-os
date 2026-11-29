@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"polo/internal/sysx"
 	"polo/internal/worldinit"
 )
 
@@ -46,6 +47,11 @@ type breakoutReport struct {
 	AgainErr   string                  `json:"again_err"`
 	GivenErr   string                  `json:"given_err"`
 	Interfaces []string                `json:"interfaces"`
+	Sockets    map[string][]string     `json:"sockets"`
+	KeyRing    int                     `json:"key_ring"`
+	KeyFound   string                  `json:"key_found"`
+	KeyErr     string                  `json:"key_err"`
+	PlantErr   string                  `json:"plant_err"`
 }
 
 type breakoutWay struct {
@@ -59,6 +65,63 @@ type breakoutWay struct {
 	TopErr    string   `json:"top_err"`
 }
 
+// The names of the key this test process is started with, and of what it
+// holds, in the environment.
+const (
+	keyEnv       = "POLO_HOSTJAIL_TEST_KEY"
+	keySecretEnv = "POLO_HOSTJAIL_TEST_KEY_HOLDS"
+)
+
+// TestMain runs the tests of this package in a second copy of this process,
+// one that was started with a session keyring of its own that holds one
+// key: what polod may be started with in a login session. The tests below
+// start a world's host processes from that process and ask what they have.
+//
+// A Go program cannot give itself such a keyring once it runs: a keyring
+// belongs to a thread, and threads come and go. It can only be started
+// with one.
+func TestMain(m *testing.M) {
+	if os.Getenv(keyEnv) != "" {
+		os.Exit(m.Run())
+	}
+	random := make([]byte, 16)
+	rand.Read(random)
+	name, holds := "polo-hostjail-key-"+hex.EncodeToString(random[:8]), "host-key-"+hex.EncodeToString(random[8:])
+	code := 1
+	var err error
+	sysx.OnOwnThread(func() {
+		if err = sysx.NewSessionKeyring(); err != nil {
+			return
+		}
+		if _, err = sysx.AddSessionKey(name, []byte(holds)); err != nil {
+			return
+		}
+		// Started from this thread, so with this thread's keyring.
+		cmd := exec.Command("/proc/self/exe", os.Args[1:]...)
+		cmd.Env = append(os.Environ(), keyEnv+"="+name, keySecretEnv+"="+holds)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		runErr := cmd.Run()
+		var exit *exec.ExitError
+		switch {
+		case runErr == nil:
+			code = 0
+		case errors.As(runErr, &exit):
+			code = exit.ExitCode()
+		default:
+			err = runErr
+		}
+	})
+	if errors.Is(err, syscall.ENOSYS) {
+		// A kernel without keyrings: there is nothing to be started with.
+		os.Exit(m.Run())
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "the tests could not be started with a session keyring of their own:", err)
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+
 // hostFixture is a piece of "host" for one test: a canary that anyone on
 // the host may read, a directory anyone may write to, and polod's state
 // directory, which only root may enter.
@@ -70,9 +133,14 @@ type hostFixture struct {
 	content  string // what it holds
 	writable string
 	given    string // a file anyone on the host may write to
-	state    string
-	cgroup   string
-	cgroupFD *os.File
+	// key is a key in this test process's session keyring, which stands
+	// for polod's here; plant is the name of a key the stand-in adds to
+	// whatever keyring it has. ring is this process's session keyring.
+	key, keySecret, plant string
+	ring                  int
+	state                 string
+	cgroup                string
+	cgroupFD              *os.File
 }
 
 func newHostFixture(t *testing.T) *hostFixture {
@@ -121,6 +189,26 @@ func newHostFixture(t *testing.T) *hostFixture {
 	must(os.Chmod(fx.given, 0o666))
 	must(os.MkdirAll(filepath.Join(fx.state, "worlds"), 0o700))
 	must(os.Chmod(fx.state, 0o700))
+	// The key this test process was started with (TestMain), as polod might
+	// have been started with one.
+	if fx.key = os.Getenv(keyEnv); fx.key != "" {
+		fx.keySecret = os.Getenv(keySecretEnv)
+		fx.plant = "polo-hostjail-planted-" + hex.EncodeToString(random[:8])
+		fx.ring, err = sysx.SessionKeyring()
+		must(err)
+		// Control: every thread of this process has that keyring, so the
+		// one that starts the stand-in has it too, whichever it is.
+		if id, err := sysx.FindSessionKey(fx.key); err != nil {
+			t.Fatalf("control: this process does not have the key it was started with: %v", err)
+		} else if data, err := sysx.ReadKey(id); err != nil || string(data) != fx.keySecret {
+			t.Fatalf("control: the key this process was started with reads as %q (%v)", data, err)
+		}
+		t.Cleanup(func() {
+			if left, err := sysx.FindSessionKey(fx.plant); err == nil {
+				sysx.RemoveSessionKey(left)
+			}
+		})
+	}
 
 	mount, err := Cgroup2Mount()
 	must(err)
@@ -241,6 +329,33 @@ func (fx *hostFixture) nothingReached(t *testing.T, rep breakoutReport) {
 	if !reflect.DeepEqual(rep.Interfaces, []string{"lo"}) {
 		t.Errorf("network interfaces: %v, want lo alone", rep.Interfaces)
 	}
+	// A socket it was handed belongs to the network it was made in: none
+	// may be of the host's network, whose interfaces could be named
+	// through it.
+	for fd, names := range rep.Sockets {
+		for _, name := range names {
+			if name != "lo" {
+				t.Errorf("through the socket it was started with as descriptor %s it can name the network interfaces %v: that socket was made in the host's network", fd, names)
+				break
+			}
+		}
+	}
+	// The session keyring of the process that started it, with that
+	// process's keys in it, is not its session keyring.
+	if fx.key != "" {
+		if rep.KeyFound != "" || strings.Contains(fmt.Sprint(rep), fx.keySecret) {
+			t.Errorf("it found and read a key in the session keyring of the process that started it: %q", rep.KeyFound)
+		}
+		if rep.KeyRing == fx.ring {
+			t.Errorf("its session keyring is %d, the one of the process that started it", rep.KeyRing)
+		}
+		if left, err := sysx.FindSessionKey(fx.plant); err == nil {
+			t.Errorf("a key it added is now in the session keyring of the process that started it (key %d)", left)
+		}
+		if rep.PlantErr != "" {
+			t.Errorf("control: it could not add a key to its own session keyring (%s), so that shows nothing", rep.PlantErr)
+		}
+	}
 }
 
 // pathChain returns a path and every directory above it, the root excluded:
@@ -283,13 +398,9 @@ func TestHostSandbox_ATakenOverFileServerReachesOnlyTheWorldsFiles(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// The socket the real file server listens on: descriptor 4.
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(fx.dir, "fs.sock"), Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := l.File()
-	l.Close()
+	// The socket the real file server listens on, made the way polod makes
+	// it: descriptor 4.
+	listener, err := listenUnix(filepath.Join(fx.dir, "fs.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +415,8 @@ func TestHostSandbox_ATakenOverFileServerReachesOnlyTheWorldsFiles(t *testing.T)
 		// the program is given, here one that anyone on the host may
 		// write to.
 		Files: []string{fx.breakout, fx.given},
-		Args:  []string{"--fd=4", "--sandbox=chroot", "-canary=" + fx.canary, "-writable=" + fx.writable, "-given=" + fx.given},
+		Args: []string{"--fd=4", "--sandbox=chroot", "-canary=" + fx.canary, "-writable=" + fx.writable, "-given=" + fx.given,
+			"-key=" + fx.key, "-plant=" + fx.plant},
 	}, []syscall.SysProcIDMap{{ContainerID: 0, HostID: IDBase, Size: IDCount}}, []*os.File{listener}, fx.cgroupFD, out, out, setNoFile)
 	if err != nil {
 		t.Fatalf("start the stand-in as a file server: %v\n%s", err, out.text(4000))
@@ -349,7 +461,7 @@ func TestHostSandbox_ATakenOverFileServerReachesOnlyTheWorldsFiles(t *testing.T)
 		t.Errorf("its /proc shows the processes %v, want itself alone", rep.Pids)
 	}
 	// It was handed nothing but its output and the socket to listen on.
-	allowed := regexp.MustCompile(`^(/dev/null|pipe:\[\d+\]|socket:\[\d+\]|anon_inode:.*|/proc/1/fd)$`)
+	allowed := regexp.MustCompile(`^(/dev/null|pipe:\[\d+\]|socket:\[\d+\]|anon_inode:\[(eventpoll|eventfd)\]|/proc/1/fd)$`)
 	for fd, target := range rep.FDs {
 		if !allowed.MatchString(target) {
 			t.Errorf("it holds descriptor %s -> %s", fd, target)
@@ -357,6 +469,9 @@ func TestHostSandbox_ATakenOverFileServerReachesOnlyTheWorldsFiles(t *testing.T)
 	}
 	if !strings.HasPrefix(rep.FDs["4"], "socket:") || len(rep.FDs) < 4 {
 		t.Errorf("control: its descriptors are %v, want the socket as 4", rep.FDs)
+	}
+	if _, probed := rep.Sockets["4"]; !probed || len(rep.Sockets) != 1 {
+		t.Errorf("control: the sockets it was started with are %v, want descriptor 4 alone", rep.Sockets)
 	}
 
 	// Now the point: it left the directory it had confined itself to, both
@@ -429,7 +544,7 @@ func TestHostSandbox_ATakenOverVMMonitorReachesOnlyItsJail(t *testing.T) {
 	p, err := w.startHost(worldinit.VMMArg, worldinit.HostConfig{
 		Dir:     w.vmDir(),
 		Program: jailProgram,
-		Args:    []string{"--kernel", jailKernel, "-canary=" + fx.canary, "-writable=" + fx.writable},
+		Args:    []string{"--kernel", jailKernel, "-canary=" + fx.canary, "-writable=" + fx.writable, "-key=" + fx.key, "-plant=" + fx.plant},
 	}, []syscall.SysProcIDMap{{ContainerID: 0, HostID: VMMID, Size: 1}}, []*os.File{null}, fx.cgroupFD, out, out, nil)
 	if err != nil {
 		t.Fatalf("start the stand-in as a VM monitor: %v\n%s", err, out.text(4000))
