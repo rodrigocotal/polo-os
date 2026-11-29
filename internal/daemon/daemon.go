@@ -89,6 +89,8 @@ type Daemon struct {
 	grants *grants.Store
 	forks  *forkStore
 
+	agents     *agentStore
+	reports    *reportStore
 	connectors *connectorStore
 	journal    *journal.Journal
 	outbox     *outbox.Outbox
@@ -211,6 +213,12 @@ func (d *Daemon) start() error {
 	if d.forks, err = loadForks(filepath.Join(d.cfg.StateDir, "forks.json")); err != nil {
 		return err
 	}
+	if d.agents, err = loadAgents(filepath.Join(d.cfg.StateDir, "agents.json")); err != nil {
+		return err
+	}
+	if d.reports, err = loadReports(filepath.Join(d.cfg.StateDir, "reports.json")); err != nil {
+		return err
+	}
 	if d.connectors, err = loadConnectors(filepath.Join(d.cfg.StateDir, "connectors")); err != nil {
 		return fmt.Errorf("connectors: %w", err)
 	}
@@ -330,6 +338,7 @@ func (d *Daemon) routes() {
 	d.vaultRoutes()
 	d.grantRoutes()
 	d.connectorRoutes()
+	d.agentRoutes()
 }
 
 func (d *Daemon) ownerStatus(r *http.Request) (any, error) {

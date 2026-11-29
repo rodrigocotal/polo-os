@@ -21,6 +21,9 @@ func init() {
 		command{path: "outbox cancel", args: "ID", short: "cancel a held action: it will not be sent", run: outboxCancel},
 		command{path: "outbox release", args: "ID", short: "send a held action now, without waiting for its hold period", run: outboxRelease},
 		command{path: "journal list", args: "[--world NAME]", short: "list the outside effects worlds have made, with class and status", run: journalList},
+		command{path: "reports list", args: "[--world NAME]", short: "list what agents have reported to the owner", run: reportsList},
+		command{path: "reports show", args: "ID", short: "show one report in full", run: reportsShow},
+		command{path: "world agent", args: "NAME [--clear] [-- COMMAND...]", short: "show or set the command that is a world's agent (run in the forks it asks for)", run: worldAgent},
 	)
 }
 
@@ -373,4 +376,131 @@ func countText(n int, explain string) string {
 		return "none"
 	}
 	return fmt.Sprintf("%d (%s)", n, explain)
+}
+
+type reportView struct {
+	ID     string   `json:"id"`
+	Time   string   `json:"time"`
+	World  string   `json:"world"`
+	Labels []string `json:"labels"`
+	Title  string   `json:"title"`
+	Body   string   `json:"body"`
+}
+
+func reports(c *cli, world string) ([]reportView, json.RawMessage, error) {
+	q := url.Values{}
+	if world != "" {
+		q.Set("world", world)
+	}
+	var raw json.RawMessage
+	if err := c.client.Call("GET", "/v1/reports?"+q.Encode(), nil, &raw); err != nil {
+		return nil, nil, err
+	}
+	var out struct {
+		Reports []reportView `json:"reports"`
+	}
+	json.Unmarshal(raw, &out)
+	return out.Reports, raw, nil
+}
+
+func reportsList(c *cli, args []string) error {
+	fs := flag.NewFlagSet("reports list", flag.ContinueOnError)
+	world := fs.String("world", "", "only this world")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usagef("reports list takes no arguments")
+	}
+	list, raw, err := reports(c, *world)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(raw)
+		return nil
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(c.stdout, "no reports")
+		return nil
+	}
+	for _, r := range list {
+		fmt.Fprintf(c.stdout, "%-6s %s  %-10s (labels: %s)  %s\n", r.ID, r.Time, r.World, labelText(r.Labels), printable(r.Title))
+	}
+	return nil
+}
+
+// reportsShow prints a report. Its text was written inside a world: it is
+// shown as text, with nothing in it that a terminal would act on, and with
+// what the world had read when it wrote it.
+func reportsShow(c *cli, args []string) error {
+	if len(args) != 1 {
+		return usagef("reports show needs the id of a report")
+	}
+	list, _, err := reports(c, "")
+	if err != nil {
+		return err
+	}
+	for _, r := range list {
+		if r.ID != args[0] {
+			continue
+		}
+		if c.json {
+			c.printJSON(r)
+			return nil
+		}
+		fmt.Fprintf(c.stdout, "report %s from world %s, %s\n", r.ID, r.World, r.Time)
+		fmt.Fprintf(c.stdout, "  labels of the world when it wrote this: %s\n", labelText(r.Labels))
+		fmt.Fprintf(c.stdout, "  (written by the agent; not verified)\n\n")
+		fmt.Fprintf(c.stdout, "  %s\n\n", printable(r.Title))
+		for _, line := range strings.Split(printable(r.Body), "\n") {
+			fmt.Fprintf(c.stdout, "  | %s\n", line)
+		}
+		return nil
+	}
+	return fmt.Errorf("no report %s", args[0])
+}
+
+func worldAgent(c *cli, args []string) error {
+	// Everything after "--" is the command, flags and all.
+	var argv []string
+	set := false
+	for i, a := range args {
+		if a == "--" {
+			argv, args, set = args[i+1:], args[:i], true
+			break
+		}
+	}
+	fs := flag.NewFlagSet("world agent", flag.ContinueOnError)
+	clear := fs.Bool("clear", false, "the world has no agent command")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || (*clear && set) || (set && len(argv) == 0) {
+		return usagef("a world name, and either a command after -- or --clear, or neither to show the command")
+	}
+	path := "/v1/worlds/" + url.PathEscape(pos[0]) + "/agent"
+	var out struct {
+		World string   `json:"world"`
+		Argv  []string `json:"argv"`
+	}
+	if set || *clear {
+		if err := c.client.Call("PUT", path, map[string]any{"argv": argv}, &out); err != nil {
+			return err
+		}
+	} else if err := c.client.Call("GET", path, nil, &out); err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(out)
+		return nil
+	}
+	if len(out.Argv) == 0 {
+		fmt.Fprintf(c.stdout, "world %s has no agent command\n", pos[0])
+		return nil
+	}
+	fmt.Fprintf(c.stdout, "agent of world %s: %s\n", pos[0], printable(strings.Join(out.Argv, " ")))
+	return nil
 }

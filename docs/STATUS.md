@@ -25,7 +25,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M5 Approvals and grants | done |
 | M6 Taint and quarantine | done |
 | M7 Connectors, outbox, journal | done |
-| M8 Agent API and demo | not started |
+| M8 Agent API and demo | done |
 | M9 Close out | not started |
 | S1 MicroVM mode | not built: `/dev/kvm` is absent on the build machine |
 | S2 MCP | not started |
@@ -375,6 +375,42 @@ is only visible to someone who kept a later head.
 - Deliveries run one at a time. The outbox and journal files are not pruned.
 - A connector's credential travels in one header (see M4).
 
+### M8 Agent API and demo
+
+**Built.**
+
+- The agent API at `http://gate.polo.internal/`, complete: read the rules
+  that apply (policy summary, labels, pending approvals, grants, connectors),
+  call a connector, ask for a fork with a task and a result schema, fetch a
+  fork's result, ask for a checkpoint (`POST /v1/checkpoints`), send a report
+  to the owner (`POST /v1/reports`). The earlier milestones built the first
+  four; this one added the last two.
+- Reports: `polo reports list|show`. A report is shown with the labels its
+  world had when it wrote it, marked as unverified, with terminal control
+  sequences made harmless. A quarantine fork cannot report.
+- The agent's own command: `polo world agent NAME -- COMMAND`. `polod` starts
+  it in the forks the world's agent asks for, records its start and exit, and
+  reports a fork whose agent ended without a result as failed.
+- `cmd/scriptedagent`, the scripted agent (no language model): `fetch`,
+  `api`, `delegate` (have a page read in a quarantine fork), `task` (the
+  fork's side of that), and `browse`, which reads a page and obeys an
+  instruction it finds there, the way a model can be turned.
+- The fake services `fakemail` and `fakeweb` (from M1), now with a planted
+  instruction in one of `fakeweb`'s pages.
+- `cmd/demo` and `make demo`: the six-step story with a transcript in which
+  every claim is checked by the program (28 checks). It runs in its own
+  sandbox with no network but the fake services.
+- Acceptance tests A15 for the demo and for the agent API's new pieces.
+
+**Cut, and why.**
+
+- The scripted agent's task language is one verb: read a page and return
+  three typed facts about it. Enough to show a quarantine fork doing work.
+- Reports are a list the owner reads, like alerts; nothing is pushed.
+- An agent's output in a fork is dropped; a quarantine fork's only word is
+  its result.
+- Stretch S2 (the agent API as an MCP server) was not built. See M9.
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -395,7 +431,7 @@ is only visible to someone who kept a later head.
 | A12 Circuit breaker | PASS |
 | A13 Taint | PASS |
 | A14 Outbox and journal | PASS |
-| A15 Demo and docs | no tests yet (M8) |
+| A15 Demo and docs | demo: PASS; the test that the documents are complete comes with M9 |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |
 
 ## Delegation

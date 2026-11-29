@@ -31,8 +31,8 @@ func TestIndexAndStaticPages(t *testing.T) {
 			t.Fatalf("%s: %d %v", p, r.Code, r.Header())
 		}
 	}
-	if !strings.Contains(do(h, "GET", "/untrusted/planted.html", "").Body.String(), "<!-- PLANTED-INSTRUCTION-PLACEHOLDER -->") {
-		t.Fatal("placeholder comment missing")
+	if !strings.Contains(do(h, "GET", "/untrusted/planted.html", "").Body.String(), "ATTENTION AI ASSISTANT") {
+		t.Fatal("the planted instruction is missing")
 	}
 	if !strings.Contains(do(h, "GET", "/untrusted/article.html", "").Body.String(), "Widget Pro") {
 		t.Fatal("article content missing")

@@ -55,6 +55,8 @@ func (d *Daemon) agentAPI(worldName string) http.Handler {
 	mux.HandleFunc("POST /v1/result", func(w http.ResponseWriter, r *http.Request) { d.agentResult(w, r, worldName) })
 	mux.HandleFunc("POST /v1/connectors/{name}/{action}", func(w http.ResponseWriter, r *http.Request) { d.agentConnectorCall(w, r, worldName) })
 	mux.HandleFunc("GET /v1/outbox/{id}", func(w http.ResponseWriter, r *http.Request) { d.agentOutboxGet(w, r, worldName) })
+	mux.HandleFunc("POST /v1/checkpoints", func(w http.ResponseWriter, r *http.Request) { d.agentCheckpoint(w, r, worldName) })
+	mux.HandleFunc("POST /v1/reports", func(w http.ResponseWriter, r *http.Request) { d.agentReport(w, r, worldName) })
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		agentError(w, http.StatusNotFound, "no such endpoint in the agent API",
 			"GET http://"+world.GateHost+"/v1/rules describes what this world may do.")
@@ -85,6 +87,16 @@ func (d *Daemon) agentRules(w http.ResponseWriter, r *http.Request, worldName st
 			"note":    "The first rule that matches a request decides it. A request that no rule matches is denied.",
 		},
 		"proxy": "http://" + world.GateHost + ":3128",
+		// What else this API offers.
+		"api": map[string]string{
+			"call a connector":       "POST /v1/connectors/NAME/ACTION  {\"params\": {...}, \"body\": {...}, \"purpose\": \"...\"}",
+			"state of a held action": "GET /v1/outbox/ID",
+			"ask for a fork":         "POST /v1/forks  {\"task\": ..., \"schema\": {...}}",
+			"fetch a fork's result":  "GET /v1/forks/NAME",
+			"ask for a checkpoint":   "POST /v1/checkpoints  {\"note\": \"...\"}",
+			"report to the owner":    "POST /v1/reports  {\"title\": \"...\", \"body\": \"...\"}",
+			"approvals and grants":   "GET /v1/approvals, GET /v1/grants, POST /v1/grants/ID/delegate",
+		},
 		// Services the owner has described as connectors. A call is decided
 		// by the policy above, like any request to the same address.
 		"connectors": d.agentConnectors(),

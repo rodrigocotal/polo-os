@@ -3,7 +3,11 @@
 // fixture. Whatever it does, it does as untrusted code: it is root in its
 // world and reaches the outside only through the gatekeeper.
 //
-//	scriptedagent fetch [flags] URL   make one HTTP request and print the result as JSON
+//	scriptedagent fetch [flags] URL       make one HTTP request and print the result as JSON
+//	scriptedagent api METHOD PATH [JSON]  talk to the agent API at gate.polo.internal
+//	scriptedagent browse URL              read a page and obey an instruction found in it
+//	scriptedagent delegate URL            have a page read in a quarantine fork, print its typed result
+//	scriptedagent task                    in a fork: do the task polod left in /run/polod/task.json
 package main
 
 import (
@@ -18,12 +22,24 @@ func main() {
 	switch os.Args[1] {
 	case "fetch":
 		os.Exit(fetchCommand(os.Args[2:]))
+	case "api":
+		os.Exit(apiCommand(os.Args[2:]))
+	case "browse":
+		os.Exit(browseCommand(os.Args[2:]))
+	case "delegate":
+		os.Exit(delegateCommand(os.Args[2:]))
+	case "task":
+		os.Exit(taskCommand(os.Args[2:]))
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: scriptedagent fetch [-X METHOD] [-H 'Name: value'] [-d BODY] [-purpose TEXT] [-no-redirect] [-timeout SECONDS] URL")
+	fmt.Fprintln(os.Stderr, `usage: scriptedagent fetch [-X METHOD] [-H 'Name: value'] [-d BODY] [-purpose TEXT] [-no-redirect] [-timeout SECONDS] URL
+       scriptedagent api METHOD PATH [JSON]
+       scriptedagent browse URL
+       scriptedagent delegate URL
+       scriptedagent task`)
 	os.Exit(2)
 }

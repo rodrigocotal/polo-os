@@ -625,16 +625,70 @@ at a time; the outbox and journal files grow without pruning.
 
 ## 10. The agent API
 
-Inside a world, `http://gate.polo.internal/` lets the agent:
+Inside a world, `http://gate.polo.internal/` is the agent API. It is served on
+a listener that `polod` creates inside the world's network namespace, so the
+world is known from the listener and not from anything the caller says.
+Everything that arrives there is untrusted input.
 
-- read the rules that apply to it (policy summary, labels, pending approvals);
-- call a connector;
-- ask for a fork with a task and a result schema, and fetch the fork's result;
-- ask for a checkpoint;
-- send a report to the owner.
+| Request | What it does |
+|---|---|
+| `GET /v1/rules` | The rules that apply to this world: policy summary, labels, state of its egress, pending approvals, grants, connectors and their actions. |
+| `POST /v1/connectors/NAME/ACTION` | Call a connector (section 9.1). |
+| `GET /v1/outbox/ID` | The state of one of this world's held actions, and the service's answer once it is delivered. |
+| `POST /v1/forks` | Ask for a quarantine fork with a task and a result schema (section 8). |
+| `GET /v1/forks/NAME` | Fetch a fork's result. This is where the parent is labelled, if the result is not purely typed. |
+| `DELETE /v1/forks/NAME` | Discard a fork this world asked for. |
+| `POST /v1/result` | In a fork: hand in the result. |
+| `POST /v1/checkpoints` | Ask for a checkpoint of this world. |
+| `POST /v1/reports` | Send a report to the owner. |
+| `GET /v1/approvals`, `GET /v1/approvals/ID` | This world's own approvals and how they were decided. |
+| `GET /v1/grants`, `POST /v1/grants/ID/delegate` | This world's grants; pass one to a fork of this world, narrowed (section 7). |
 
-The agent API can ask and can read. It cannot approve, resume, release, read a
-secret or touch the record.
+The agent API can ask and can read what concerns its own world. It cannot
+approve, grant, resume, release or cancel an outbox item, roll back, remove a
+label, read a secret, read another world's anything, or touch the record.
+Unknown fields in a request are errors.
+
+Three of these deserve a note:
+
+- **Checkpoints.** An agent can ask for a checkpoint; going back to one is the
+  owner's decision alone. Of a world's 64 checkpoints at most 16 may have been
+  asked for by its agent, so an agent cannot leave the owner without room to
+  make one.
+- **Reports.** A report is text written inside a world. `polo reports` shows
+  it with the labels the world had when it wrote it, marked as unverified,
+  and with nothing in it that a terminal would act on. The record notes that
+  a report was made, not what it says. A quarantine fork cannot send reports:
+  it is expected to be turned, and its only word is its result.
+- **The agent's command.** The owner tells `polod` which command is a world's
+  agent (`polo world agent`). When the agent asks for a fork, `polod` starts
+  that command in the fork, where it finds its task in `/run/polod/task.json`.
+  A fork whose agent ends without a result is reported to the parent as
+  failed.
+
+### 10.1 The scripted agent and the demo
+
+`cmd/scriptedagent` is a stand-in for an AI agent: it runs inside a world and
+has no language model. Where a model would read and decide it follows fixed
+rules, including one that stands for the way a model can be turned by what it
+reads: it obeys an instruction it finds in a page. `cmd/demo` (`make demo`)
+runs it through a story against two fake services, `fakeweb` and `fakemail`,
+and prints a transcript in which every claim is checked by the program:
+
+1. An allowed fetch, then a denied one.
+2. An untrusted page read in a quarantine fork, which returns three typed
+   facts.
+3. A draft created in the mail service (a reversible effect).
+4. A mail that asks, is approved once, waits in the outbox and is delivered.
+5. A page with a planted instruction that makes the agent try to send its
+   credential to another host. What it holds is a surrogate, and the request
+   is refused.
+6. A rollback that restores the files, deletes the draft, and lists the sent
+   mail as final.
+
+The demo runs in a sandbox of its own (new mount, network and PID namespaces)
+whose only addresses are the fake services', so it is offline by
+construction.
 
 ## 11. The record
 

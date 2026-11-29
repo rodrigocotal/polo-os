@@ -341,15 +341,12 @@ func (d *Daemon) discardWorld(name string) error {
 	d.forks.forget(name)
 	// What the world still had waiting to be sent is not sent.
 	d.outbox.CancelWorld(name, "its world was discarded")
+	d.agents.set(name, nil)
 	if err := d.vault.UnbindWorld(name); err != nil {
 		return err
 	}
 	return d.grants.ForgetWorld(name)
 }
-
-// startAgentIn runs the agent's own command in a fork, if the owner has set
-// one for the world. It is filled in with the agent API's last pieces.
-func (d *Daemon) startAgentIn(fork string) {}
 
 // forkRunFiles are the files a fork with a task finds under /run.
 func (d *Daemon) forkRunFiles(worldName string) map[string]world.RunFile {
