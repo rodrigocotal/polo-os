@@ -22,9 +22,20 @@ type harness struct {
 	paused  atomic.Bool
 	mu      sync.Mutex
 	changes []string
+	// sentAt holds the time of every delivery attempt.
+	sentAt []time.Time
 	// deliver, if set, replaces the default "it worked" outcome.
 	deliver func(n int64, it Item) Outcome
 }
+
+// These tests must not depend on how fast the machine is. Where a test
+// expects something to happen, it runs the delivery loop until it has
+// happened (runUntil), however long that takes within reason. Where it
+// expects something not to happen before a certain time, it compares clock
+// readings and does not count on having looked early enough. Only where
+// nothing must happen at all does it simply watch for a while (run): being
+// slow cannot make such a check fail.
+const patience = 60 * time.Second
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
@@ -36,6 +47,9 @@ func newHarness(t *testing.T) *harness {
 func (h *harness) hooks() Hooks {
 	return Hooks{
 		Deliver: func(ctx context.Context, it Item) Outcome {
+			h.mu.Lock()
+			h.sentAt = append(h.sentAt, time.Now())
+			h.mu.Unlock()
 			n := h.sent.Add(1)
 			if h.deliver != nil {
 				return h.deliver(n, it)
@@ -66,6 +80,55 @@ func (h *harness) run(d time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	h.o.Run(ctx)
+}
+
+// runUntil runs the delivery loop until cond holds, and stops it. It fails
+// the test if cond does not come to hold.
+func (h *harness) runUntil(what string, cond func() bool) {
+	h.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { h.o.Run(ctx); close(done) }()
+	held := false
+	for deadline := time.Now().Add(patience); ; time.Sleep(5 * time.Millisecond) {
+		if held = cond(); held || time.Now().After(deadline) {
+			break
+		}
+	}
+	cancel()
+	<-done
+	if !held {
+		h.t.Fatalf("after %v: not %s", patience, what)
+	}
+}
+
+// is returns a condition: the item has this status.
+func (h *harness) is(id, status string) func() bool {
+	return func() bool {
+		it, ok := h.o.Get(id)
+		return ok && it.Status == status
+	}
+}
+
+// due returns the time an item is held until.
+func (h *harness) due(it Item) time.Time {
+	h.t.Helper()
+	when, err := time.Parse(time.RFC3339Nano, it.ReleaseAt)
+	if err != nil {
+		h.t.Fatalf("release time %q: %v", it.ReleaseAt, err)
+	}
+	return when
+}
+
+// firstSent returns the time of the first delivery attempt.
+func (h *harness) firstSent() time.Time {
+	h.t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.sentAt) == 0 {
+		h.t.Fatal("nothing was sent")
+	}
+	return h.sentAt[0]
 }
 
 // add puts a journalled item into the outbox.
@@ -102,12 +165,18 @@ func TestHeldUntilItsTimeThenDeliveredOnce(t *testing.T) {
 		t.Fatalf("new item: %+v", it)
 	}
 	h.run(250 * time.Millisecond)
-	if h.sent.Load() != 0 || h.status(it.ID) != Held {
-		t.Fatalf("delivered %d times during the hold, status %s", h.sent.Load(), h.status(it.ID))
+	// Looked at while the hold still lasts, nothing has been sent. (On a
+	// machine that stood still for a moment the hold may be over by now;
+	// the clock readings below settle it either way.)
+	if sent, status := h.sent.Load(), h.status(it.ID); time.Now().Before(h.due(it)) && (sent != 0 || status != Held) {
+		t.Fatalf("delivered %d times during the hold, status %s", sent, status)
 	}
-	h.run(600 * time.Millisecond)
-	if h.sent.Load() != 1 || h.status(it.ID) != Delivered {
-		t.Fatalf("after the hold: delivered %d times, status %s", h.sent.Load(), h.status(it.ID))
+	h.runUntil("delivered", h.is(it.ID, Delivered))
+	if h.sent.Load() != 1 {
+		t.Fatalf("after the hold: delivered %d times", h.sent.Load())
+	}
+	if first := h.firstSent(); first.Before(h.due(it)) {
+		t.Fatalf("sent at %v, before its time %v", first, h.due(it))
 	}
 	h.run(400 * time.Millisecond)
 	if h.sent.Load() != 1 {
@@ -141,7 +210,8 @@ func TestNothingLeavesBeforeItIsJournalled(t *testing.T) {
 	if err := h.o.SetEffect(it.ID, "ef-1"); err != nil {
 		t.Fatal(err)
 	}
-	h.run(400 * time.Millisecond)
+	h.runUntil("delivered once journalled", h.is(it.ID, Delivered))
+	h.run(200 * time.Millisecond)
 	if h.sent.Load() != 1 {
 		t.Fatalf("delivered %d times once journalled", h.sent.Load())
 	}
@@ -220,12 +290,9 @@ func TestStateIsOnDiskBeforeTheRequestLeaves(t *testing.T) {
 		return Outcome{Status: 200, Wrote: true}
 	}
 	it := h.add("home", 0)
-	h.run(300 * time.Millisecond)
+	h.runUntil("delivered", h.is(it.ID, Delivered))
 	if onDisk != Delivering {
 		t.Fatalf("while the request was being sent the file said %q, want %q", onDisk, Delivering)
-	}
-	if h.status(it.ID) != Delivered {
-		t.Fatal("not delivered")
 	}
 }
 
@@ -267,12 +334,30 @@ func TestInterruptedDeliveryIsNotRepeated(t *testing.T) {
 }
 
 func TestHeldItemsSurviveARestart(t *testing.T) {
-	h := newHarness(t)
-	soon := h.add("home", 300*time.Millisecond)
-	later := h.add("home", time.Hour)
-	h.run(100 * time.Millisecond)
-	// A new polod, some time after the first hold is over.
-	time.Sleep(400 * time.Millisecond)
+	// The first polod stops while the item is still held. How long the
+	// hold has to be for that depends on the machine: if the first polod
+	// was still running when the hold ended, the attempt shows nothing
+	// about restarts and is made again with a longer hold.
+	var h *harness
+	var soon, later Item
+	for hold := time.Second; ; hold *= 2 {
+		h = newHarness(t)
+		soon = h.add("home", hold)
+		later = h.add("home", time.Hour)
+		h.run(100 * time.Millisecond)
+		if stopped := time.Now(); stopped.Before(h.due(soon)) {
+			break
+		}
+		if hold > patience {
+			t.Fatalf("the first run, of a tenth of a second, took longer than a hold of %v", hold)
+		}
+	}
+	if h.sent.Load() != 0 || h.status(soon.ID) != Held {
+		t.Fatalf("sent %d times before its time, status %s", h.sent.Load(), h.status(soon.ID))
+	}
+	// A new polod, some time after the first hold is over. Nothing ran in
+	// between.
+	time.Sleep(time.Until(h.due(soon)) + 100*time.Millisecond)
 	h.open()
 	if h.sent.Load() != 0 {
 		t.Fatal("sent while nothing was running")
@@ -281,9 +366,9 @@ func TestHeldItemsSurviveARestart(t *testing.T) {
 	if got.Status != Held || got.ReleaseAt != soon.ReleaseAt || got.Key != soon.Key {
 		t.Fatalf("after a restart: %+v, was %+v", got, soon)
 	}
-	h.run(400 * time.Millisecond)
-	if h.sent.Load() != 1 || h.status(soon.ID) != Delivered || h.status(later.ID) != Held {
-		t.Fatalf("after a restart: sent %d, %s, %s", h.sent.Load(), h.status(soon.ID), h.status(later.ID))
+	h.runUntil("delivered after a restart", h.is(soon.ID, Delivered))
+	if h.sent.Load() != 1 || h.status(later.ID) != Held {
+		t.Fatalf("after a restart: sent %d, the later item is %s", h.sent.Load(), h.status(later.ID))
 	}
 	h.open()
 	h.run(300 * time.Millisecond)
@@ -304,7 +389,8 @@ func TestAnAttemptThatSentNothingIsRepeated(t *testing.T) {
 		return Outcome{Status: 201, Wrote: true}
 	}
 	it := h.add("home", 0)
-	h.run(time.Second)
+	h.runUntil("delivered at the third attempt", h.is(it.ID, Delivered))
+	h.run(200 * time.Millisecond)
 	got, _ := h.o.Get(it.ID)
 	if got.Status != Delivered || got.Attempts != 3 || h.sent.Load() != 3 {
 		t.Fatalf("after two attempts that sent nothing: %+v, %d attempts made", got, h.sent.Load())
@@ -318,7 +404,7 @@ func TestGivingUpWhenNothingCanBeSent(t *testing.T) {
 	h := newHarness(t)
 	h.deliver = func(int64, Item) Outcome { return Outcome{Err: errors.New("no route")} }
 	it := h.add("home", 0)
-	h.run(2 * time.Second)
+	h.runUntil("given up", h.is(it.ID, Failed))
 	got, _ := h.o.Get(it.ID)
 	if got.Status != Failed || got.Attempts != maxAttempts || h.sent.Load() != maxAttempts {
 		t.Fatalf("after %d attempts: %+v", h.sent.Load(), got)
@@ -338,7 +424,8 @@ func TestSentWithoutAnAnswerIsUncertainAndNotRepeated(t *testing.T) {
 		return Outcome{Err: errors.New("connection reset"), Wrote: true}
 	}
 	it := h.add("home", 0)
-	h.run(500 * time.Millisecond)
+	h.runUntil("uncertain", h.is(it.ID, Uncertain))
+	h.run(200 * time.Millisecond)
 	if h.sent.Load() != 1 || h.status(it.ID) != Uncertain {
 		t.Fatalf("sent %d times, status %s; want 1 and uncertain", h.sent.Load(), h.status(it.ID))
 	}
@@ -387,9 +474,9 @@ func TestAPausedWorldSendsNothing(t *testing.T) {
 		t.Fatalf("an item of a paused world was released: %v", err)
 	}
 	h.paused.Store(false)
-	h.run(400 * time.Millisecond)
-	if h.sent.Load() != 1 || h.status(it.ID) != Delivered {
-		t.Fatal("not delivered once the world was resumed")
+	h.runUntil("delivered once the world was resumed", h.is(it.ID, Delivered))
+	if h.sent.Load() != 1 {
+		t.Fatalf("sent %d times once the world was resumed", h.sent.Load())
 	}
 }
 

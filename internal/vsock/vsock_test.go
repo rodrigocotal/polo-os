@@ -38,7 +38,8 @@ func fakeHypervisor(t *testing.T, answer string, echo bool) (path string, asked 
 					return
 				}
 				if answer == "hang" {
-					time.Sleep(2 * time.Second)
+					// Says nothing for longer than any test waits.
+					time.Sleep(2 * time.Minute)
 					return
 				}
 				io.WriteString(c, answer)
@@ -55,7 +56,7 @@ func TestDial(t *testing.T) {
 	// The guest listens: the connection is handed over with nothing of
 	// what follows the answer taken from it.
 	path, asked := fakeHypervisor(t, "OK 1073741824\nfirst bytes from the guest", false)
-	conn, err := Dial(path, 7, 2*time.Second)
+	conn, err := Dial(path, 7, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,10 @@ func TestDial(t *testing.T) {
 			conn.Close()
 			t.Errorf("%s: Dial succeeded", name)
 		}
-		if took := time.Since(began); took > time.Second {
+		// A Dial that did not keep to its limit would wait for the other
+		// side, which in the last case says nothing for two minutes. The
+		// bound is wide so that a slow machine does not look like that.
+		if took := time.Since(began); took > 30*time.Second {
 			t.Errorf("%s: Dial took %v with a limit of 300ms", name, took)
 		}
 	}

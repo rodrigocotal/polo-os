@@ -172,7 +172,8 @@ func TestServeHTTPAndHTTPS(t *testing.T) {
 	}()
 	re := regexp.MustCompile(`^demo: ready http=(\S+) https=(\S+)\n$`)
 	var m []string
-	for i := 0; i < 200 && m == nil; i++ {
+	// However slow the machine: wait for the line, not for a time.
+	for i := 0; i < 6000 && m == nil; i++ {
 		m = re.FindStringSubmatch(ready.String())
 		time.Sleep(10 * time.Millisecond)
 	}

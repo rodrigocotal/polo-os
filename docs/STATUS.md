@@ -584,11 +584,26 @@ process, that thread could not be thrown away and stayed in the other
 namespace, and everything the test process later read through `/proc/self`
 described that namespace. The helper now uses `sysx.OnOwnThread`, which
 never uses the main thread, and checks afterwards that the test process is
-where it was. A unit test runs it 6400 times; with the old pattern it fails
-every time. `polod`'s own code for network namespaces used the same pattern
-since M2. There the effect would have been one parked thread of `polod`
-left in a world's network namespace, running nothing; no test had noticed.
-It is fixed the same way.
+where it was. A unit test calls it 6400 times from 16 goroutines; with the
+old pattern that test failed each of the three times it was run. `polod`'s
+own code for network namespaces used the same pattern since M2. There the
+effect would have been one parked thread of `polod` left in a world's
+network namespace, running nothing; no test had noticed. It is fixed the
+same way.
+
+**A second failed run.** Another run on correct code ended with all sixteen
+criteria PASS and two unit tests of the outbox (M7) failed. Those tests ran
+the delivery loop for a fixed fraction of a second and then expected an
+item to have been delivered, or not yet: on a machine that stood still for
+a moment longer than their margin, they were wrong. They were reproduced on
+the build machine under heavy load (4 failures in 6 runs of the package).
+They now run the loop until what they expect has happened, and where
+something must not happen before its time they compare clock readings
+instead of counting on having looked early enough. What they assert is
+unchanged, and one assertion is new: the first attempt is not before the
+item's release time. Under the same load the package then passed 16 runs
+out of 16. Three bounds in other unit tests (`internal/vsock`,
+`internal/fakesvc`) were widened for the same reason.
 
 **Cut, and why.**
 
@@ -607,8 +622,8 @@ It is fixed the same way.
   there is between a taken-over one and the host's kernel. The file
   server's `/proc` is a whole one, of its own PID namespace, because
   `virtiofsd` reads a kernel limit there when it starts: it shows no other
-  process, and it shows what any unprivileged process can read about the
-  host's kernel.
+  process, and it shows what any unprivileged process can read there about
+  the host's kernel and machine.
 - **One VM size for all worlds, and no resource limits**, as in namespace
   mode.
 - **No memory snapshots.** A checkpoint is of files; a rollback restarts
@@ -717,11 +732,11 @@ machine (Linux x86_64, no `/dev/kvm`), and on the `check` workflow's machine
 ## Delegation
 
 One entry for each subagent or workflow stage that was started, with the
-task, the model asked for, and why. Seven subagents were started in the
+task, the model asked for, and why. Eight subagents were started in the
 whole run and no workflow. No model was fixed by configuration or replaced.
 The main session, on its own (the strongest) model, wrote everything else
 itself, including all code on a trust boundary. No subagent wrote any part
-of S1 or S2; two reviewed them, and three read logs.
+of S1 or S2; two reviewed them, and four read logs.
 
 - **M1, fake services.** Task: build `fakemail`, `fakeweb` and their shared
   request-log package (`cmd/fakemail`, `cmd/fakeweb`, `internal/fakesvc`) with
@@ -769,8 +784,8 @@ of S1 or S2; two reviewed them, and three read logs.
   session keyring, in both modes) and one low (the file server's socket
   belonged to the host's network), and gaps in the tests and documents to
   match. Listed under "Review findings" below.
-- **S1, reading logs of the `check` workflow** (three subagents, one for
-  each of three sets of runs). Task: fetch the log of a job and quote named
+- **S1, reading logs of the `check` workflow** (four subagents, one for
+  each of four sets of runs). Task: fetch the log of a job and quote named
   lines from it: the summary, the demo's output in microVM mode, the
   evidence the tests printed, the output of failed tests. Model asked for:
   `haiku`. Why: finding and reading, with one right answer and nothing to
