@@ -582,8 +582,10 @@ and then on the working branch.
 - **Nothing of a world's files is cached in the guest.** That keeps what the
   guest sees and what `polod` checkpoints and writes the same thing, and it
   costs speed, and with the file server used here it means that a file on
-  the world's root cannot be mapped into memory for shared writing. `/dev/shm`
-  and `/run` can. `docs/DESIGN.md` section 4.7 and the roadmap say more.
+  the world's root cannot be mapped into memory for shared writing: on the
+  `check` workflow's machine the call failed with "no such device", while
+  files in `/dev/shm` and `/run` could be mapped. `docs/DESIGN.md` section
+  4.7 and the roadmap say more.
 - **A distribution kernel as guest.** It boots in about a second. A kernel
   built for the purpose would be smaller and faster and is not something
   this slice may download or build.
