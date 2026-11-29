@@ -56,7 +56,7 @@ func leftovers(t *testing.T, d *testbed.Daemon, world string) []string {
 	return out
 }
 
-func polodHash(t *testing.T, d *testbed.Daemon, world string) string {
+func daemonHash(t *testing.T, d *testbed.Daemon, world string) string {
 	t.Helper()
 	var out struct {
 		TreeHash string `json:"tree_hash"`
@@ -77,7 +77,7 @@ func TestA06_Forks_MergeThatFailsPartWayIsUndone(t *testing.T) {
 		t.Fatal(err)
 	}
 	wsh(t, d, "home", "nohup sleep 300 >/dev/null 2>&1 &")
-	before := polodHash(t, d, "home")
+	before := daemonHash(t, d, "home")
 	const parentFiles = `cat /srv/data/kept.txt /srv/data/edited.txt; ls /srv/data | tr '\n' ' '`
 	const wantFiles = "original\noriginal\nedited.txt kept.txt "
 
@@ -92,7 +92,7 @@ func TestA06_Forks_MergeThatFailsPartWayIsUndone(t *testing.T) {
 	if got := wsh(t, d, "home", parentFiles); got != wantFiles {
 		t.Fatalf("the parent's files after a merge that failed part-way: %q, want %q", got, wantFiles)
 	}
-	if after := polodHash(t, d, "home"); after != before {
+	if after := daemonHash(t, d, "home"); after != before {
 		t.Fatalf("the parent's tree hash changed across a failed merge: %s -> %s", before, after)
 	}
 	wantLabels(t, d, "home", "", "the parent after a failed merge")
@@ -141,7 +141,7 @@ func TestA06_Forks_MergeInterruptedByAStopIsUndoneAtStart(t *testing.T) {
 	d := taintedFork(t)
 	polo(t, d, "world", "stop", "side")
 	polo(t, d, "world", "stop", "home")
-	before := polodHash(t, d, "home")
+	before := daemonHash(t, d, "home")
 	if err := d.Stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestA06_Forks_MergeInterruptedByAStopIsUndoneAtStart(t *testing.T) {
 	if err := d.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if after := polodHash(t, d, "home"); after != before {
+	if after := daemonHash(t, d, "home"); after != before {
 		t.Fatalf("after the restart the parent's tree hash is %s, before the merge it was %s", after, before)
 	}
 	wantLabels(t, d, "home", "", "the parent after an interrupted merge was undone")
