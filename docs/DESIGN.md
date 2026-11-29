@@ -163,12 +163,16 @@ namespaces**, plus a cgroup namespace.
   unreachable by any path. The root overlay is mounted `nodev` and `nosuid`.
 - **PID namespace.** The world sees only its own processes. Stopping a world
   kills its init, and the kernel then kills every process in the namespace.
-- **Network namespace.** It contains a loopback interface and nothing else: no
-  virtual cable, no bridge, no route to anywhere. `polod` enters the namespace
-  once to create two listening sockets (the agent API and the proxy) and then
-  serves them from the host side. This is the world's only network path. A
-  connection's world is known from the listener that accepted it, so a world
-  cannot pretend to be another.
+- **Network namespace.** It contains a loopback interface and nothing else:
+  no virtual cable, no bridge, no route to anywhere. `polod` enters the
+  namespace once to create two listening sockets (the agent API and the
+  proxy) and then serves them from the host side. It enters on a thread that
+  is used for nothing else and ends with that work, and that is never the
+  main thread of `polod`, which could not be ended
+  (`internal/sysx/thread.go`): no thread of `polod` stays in a world's
+  network namespace. This is the world's only network path. A connection's
+  world is known from the listener that accepted it, so a world cannot
+  pretend to be another.
 - **Reduced capabilities.** Before any agent code runs, the init drops the
   capability bounding set to a short list (no `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`,
   `CAP_NET_RAW`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_MKNOD` and so on),
@@ -356,12 +360,14 @@ what runs the world's processes differs.
   world put`, a merge) and what it writes must be what the guest sees next.
   That also means nothing a command has written is still only in the guest
   when the world is frozen for a checkpoint.
-- **The link.** `polod` makes a network namespace that no process is ever
-  in, creates a tap device there with the gate's address, and creates its two
-  listening sockets there. The monitor is handed the tap's descriptor and
-  lives in an empty network namespace of its own; so does the file server.
-  Inside the VM there is `lo` and one device with the other address of a
-  two-address network. IPv6 is off in the link's namespace.
+- **The link.** `polod` makes a network namespace that no process is ever in,
+  creates a tap device there with the gate's address, and creates its two
+  listening sockets there. The thread that does this ends with the work, as
+  in namespace mode, so no thread of `polod` stays there either. The monitor
+  is handed the tap's descriptor and lives in an empty network namespace of
+  its own; so does the file server. Inside the VM there is `lo` and one
+  device with the other address of a two-address network. IPv6 is off in the
+  link's namespace.
 - **The cgroup** holds the monitor and the file server. Freezing it stops
   the vCPUs and the file server together, which is how a running world is
   made quiet for a checkpoint; killing it ends the world. Both processes are

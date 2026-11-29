@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 
+	"polo/internal/sysx"
 	"polo/internal/testbed"
 	"polo/internal/world"
 )
@@ -222,13 +223,16 @@ func mountNamespaceOf(t *testing.T, pid int, skip ...string) (map[string]nsMount
 		tree   map[string]string
 		err    error
 	}
-	done := make(chan result, 1)
-	go func() {
-		res := result{mounts: map[string]nsMount{}, tree: map[string]string{}}
-		defer func() { done <- res }()
-		// This thread moves into the other namespace and is used for
-		// nothing else: it is never unlocked, so it ends with this function.
-		runtime.LockOSThread()
+	// Where this test process is. It must still be there afterwards.
+	before, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := result{mounts: map[string]nsMount{}, tree: map[string]string{}}
+	// The thread that does this moves into the other namespace. It is used
+	// for nothing else and ends with the function, and it is never the main
+	// thread of this process, which would stay there for good.
+	sysx.OnOwnThread(func() {
 		task, err := os.Open(fmt.Sprintf("/proc/self/task/%d", syscall.Gettid()))
 		if err != nil {
 			res.err = err
@@ -273,8 +277,8 @@ func mountNamespaceOf(t *testing.T, pid int, skip ...string) (map[string]nsMount
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 			// id parent major:minor root mount-point options ... - type source super-options
-			before, after, ok := strings.Cut(line, " - ")
-			f, g := strings.Fields(before), strings.Fields(after)
+			left, right, ok := strings.Cut(line, " - ")
+			f, g := strings.Fields(left), strings.Fields(right)
 			if !ok || len(f) < 6 || len(g) < 1 {
 				res.err = fmt.Errorf("mountinfo line %q", line)
 				return
@@ -306,8 +310,10 @@ func mountNamespaceOf(t *testing.T, pid int, skip ...string) (map[string]nsMount
 			}
 			return nil
 		})
-	}()
-	res := <-done
+	})
+	if after, err := os.Readlink("/proc/self/ns/mnt"); err != nil || after != before {
+		t.Fatalf("looking into the mount namespace of pid %d moved this test process: it was in %s and is in %s (%v)", pid, before, after, err)
+	}
 	if res.err != nil {
 		names := make([]string, 0, 40)
 		for path := range res.tree {

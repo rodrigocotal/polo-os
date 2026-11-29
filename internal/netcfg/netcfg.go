@@ -13,35 +13,35 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"runtime"
 	"syscall"
 	"unsafe"
+
+	"polo/internal/sysx"
 )
 
 // InNamespace runs fn on a fresh OS thread that has joined the network
 // namespace at nsPath (for example /proc/<pid>/ns/net). Sockets created by
 // fn belong to that namespace and keep working after fn returns.
 //
-// The thread is never returned to the Go scheduler: it ends with the
-// goroutine, so no other goroutine can find itself in the wrong namespace.
+// The thread is never returned to the Go scheduler: it ends with fn, so no
+// other goroutine can find itself in the wrong namespace. It is never the
+// main thread of the process, which could not be ended and would stay in
+// that namespace; see sysx.OnOwnThread.
 func InNamespace(nsPath string, fn func() error) error {
-	errc := make(chan error, 1)
-	go func() {
-		// Deliberately not unlocked; see above.
-		runtime.LockOSThread()
-		f, err := os.Open(nsPath)
-		if err != nil {
-			errc <- err
+	var err error
+	sysx.OnOwnThread(func() {
+		var f *os.File
+		if f, err = os.Open(nsPath); err != nil {
 			return
 		}
 		defer f.Close()
 		if _, _, errno := syscall.RawSyscall(sysSetns, f.Fd(), syscall.CLONE_NEWNET, 0); errno != 0 {
-			errc <- fmt.Errorf("setns %s: %w", nsPath, errno)
+			err = fmt.Errorf("setns %s: %w", nsPath, errno)
 			return
 		}
-		errc <- fn()
-	}()
-	return <-errc
+		err = fn()
+	})
+	return err
 }
 
 // ifreq is struct ifreq for the flag ioctls: a name and a short.
@@ -203,32 +203,24 @@ func NewTap(name string) (*os.File, error) {
 //
 // As in InNamespace the thread is never returned to the Go scheduler.
 func NewNamespace(fn func() error) (*os.File, error) {
-	type result struct {
-		ns  *os.File
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		// Deliberately not unlocked.
-		runtime.LockOSThread()
-		if err := syscall.Unshare(syscall.CLONE_NEWNET); err != nil {
-			done <- result{nil, fmt.Errorf("new network namespace: %w", err)}
+	var ns *os.File
+	var err error
+	// A thread of its own that ends with the work, and never the main
+	// thread: no thread of this process stays in the new namespace.
+	sysx.OnOwnThread(func() {
+		if err = syscall.Unshare(syscall.CLONE_NEWNET); err != nil {
+			err = fmt.Errorf("new network namespace: %w", err)
 			return
 		}
-		ns, err := os.Open("/proc/thread-self/ns/net")
-		if err != nil {
-			done <- result{nil, err}
+		if ns, err = os.Open("/proc/thread-self/ns/net"); err != nil {
 			return
 		}
-		if err := fn(); err != nil {
+		if err = fn(); err != nil {
 			ns.Close()
-			done <- result{nil, err}
-			return
+			ns = nil
 		}
-		done <- result{ns, nil}
-	}()
-	r := <-done
-	return r.ns, r.err
+	})
+	return ns, err
 }
 
 // DisableIPv6 turns IPv6 off for every interface, present and future, of the

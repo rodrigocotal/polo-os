@@ -632,7 +632,35 @@ func TestA04_Isolation_NoDirectNetworkPath(t *testing.T) {
 		}
 		network = "the world's only interface is lo and its route table is empty"
 	}
-	t.Logf("evidence: the host reaches the fake outside service at 192.0.2.10:8080; from inside the world %d direct connections failed (%s); %s",
+	// polod went into the world's network namespace to set up the link, or
+	// made that namespace. It must not have stayed: every thread of polod
+	// is in the network namespace polod started in, which is this test's.
+	// (A thread that did the work may take a moment to end.)
+	mine, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stayed := ""
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		stayed = ""
+		tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", d.Pid()))
+		if err != nil || len(tasks) == 0 {
+			t.Fatalf("control: the threads of polod cannot be listed: %v", err)
+		}
+		for _, task := range tasks {
+			ns, err := os.Readlink(fmt.Sprintf("/proc/%d/task/%s/ns/net", d.Pid(), task.Name()))
+			if err == nil && ns != mine {
+				stayed = fmt.Sprintf("thread %s of polod (pid %d) is in %s, not in %s", task.Name(), d.Pid(), ns, mine)
+			}
+		}
+		if stayed == "" || time.Now().After(deadline) {
+			break
+		}
+	}
+	if stayed != "" {
+		t.Errorf("polod stayed in a world's network namespace: %s", stayed)
+	}
+	t.Logf("evidence: the host reaches the fake outside service at 192.0.2.10:8080; from inside the world %d direct connections failed (%s); %s; no thread of polod is in the world's network namespace",
 		len(targets), strings.Join(reasons, "; "), network)
 }
 

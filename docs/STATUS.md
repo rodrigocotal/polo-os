@@ -535,7 +535,17 @@ and then on the working branch.
   of the two tests fail.
 - A test that a world sees at once what the host writes into it, and the
   host what the world writes: a file rewritten, a name that was missing a
-  moment ago, a directory that grew. A16 runs it with every world a VM.
+  moment ago, a directory that grew. A16 runs it with every world a VM. It
+  was seen to fail there: on a scratch commit that let the guest cache
+  files, on purpose, the world still read the old content of a file the
+  host had just rewritten, and seven tests of A5, A6 and A14 failed with it.
+- `internal/sysx/thread.go`: code that changes the namespace of the thread
+  it runs on now runs on a thread that ends with it and is never the main
+  thread of the process. `polod` uses it where it enters a world's network
+  namespace (namespace mode) and where it makes the link's namespace
+  (microVM mode), and A4 now checks, in both modes, that no thread of
+  `polod` is left in a world's network namespace. See "A failed run" below
+  for how this was found.
 - A world is the same world in both modes, and a test says so: one made in
   namespace mode is started by a `polod` in microVM mode with every file,
   owner, mode and link as before and the same tree hash, is changed there as
@@ -555,6 +565,22 @@ and then on the working branch.
   and nowhere else. `make demo ISOLATION=microvm` runs the demo in this
   mode, and the `check` workflow does that after `make check`. The workflow
   installs `virtiofsd`.
+
+**A failed run, and what it was.** One run of the `check` workflow on
+correct code ended with A16 FAIL: three tests in microVM mode reported that
+no cgroup hierarchy was mounted. The same code passed in the runs before and
+after. The cause was in a test helper added for the review's second finding.
+It enters another process's mount namespace on a thread that is then thrown
+away; when the Go scheduler happened to give it the main thread of the test
+process, that thread could not be thrown away and stayed in the other
+namespace, and everything the test process later read through `/proc/self`
+described that namespace. The helper now uses `sysx.OnOwnThread`, which
+never uses the main thread, and checks afterwards that the test process is
+where it was. A unit test runs it 6400 times; with the old pattern it fails
+every time. `polod`'s own code for network namespaces used the same pattern
+since M2. There the effect would have been one parked thread of `polod`
+left in a world's network namespace, running nothing; no test had noticed.
+It is fixed the same way.
 
 **Cut, and why.**
 
