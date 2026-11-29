@@ -15,8 +15,11 @@ import (
 // is absent from the record. A surrogate sent to another host is denied and
 // recorded.
 
+// The fake services are marked trusted so that their responses do not label
+// the world; the taint rule has its own test (A13).
 const a10Policy = `{
   "version": 1,
+  "trusted": [{"host": "` + testbed.MailHost + `"}, {"host": "` + testbed.WebHost + `"}],
   "rules": [
     {"id": "mail", "world": "*", "scheme": "https", "host": "` + testbed.MailHost + `", "path": "/**", "decision": "allow"},
     {"id": "mail-http", "world": "*", "scheme": "http", "host": "` + testbed.MailHost + `", "path": "/**", "decision": "allow"},

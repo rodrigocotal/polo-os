@@ -14,8 +14,12 @@ import (
 // A8 Policy and TLS. Allow, ask and deny each work, including a rule that
 // matches on the path of an HTTPS request.
 
+// The two fake web names are marked trusted, so that a response from them
+// does not label the world: this test is about policy matching, and the
+// taint rule has its own test (A13).
 const a08Policy = `{
   "version": 1,
+  "trusted": [{"host": "` + testbed.WebHost + `"}, {"host": "` + testbed.DocsHost + `"}],
   "rules": [
     {"id": "web-public",   "world": "home", "scheme": "https", "host": "` + testbed.WebHost + `", "methods": ["GET", "HEAD"], "path": "/public/**", "decision": "allow"},
     {"id": "docs-guide",   "world": "home", "scheme": "https", "host": "` + testbed.DocsHost + `", "methods": ["GET"], "path": "/docs/guide.html", "decision": "allow"},

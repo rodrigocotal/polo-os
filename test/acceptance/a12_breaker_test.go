@@ -11,8 +11,11 @@ import (
 // A12 Circuit breaker. Three denials in a row, or twenty in a session, pause
 // egress and alert the owner. Only the owner can resume.
 
+// The fake web service is marked trusted so that its responses do not label
+// the world; the taint rule has its own test (A13).
 const a12Policy = `{
   "version": 1,
+  "trusted": [{"host": "` + testbed.WebHost + `"}],
   "rules": [
     {"id": "public", "world": "home", "scheme": "https", "host": "` + testbed.WebHost + `", "methods": ["GET"], "path": "/public/**", "decision": "allow"},
     {"id": "internal-name", "world": "home", "scheme": "http", "host": "loop.example.test", "path": "/**", "decision": "allow"}

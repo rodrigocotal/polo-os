@@ -17,10 +17,11 @@ import (
 // that polod could reach, so a refusal is the gatekeeper's doing and a
 // single accepted connection on a canary fails the test.
 
-// a09Policy permits everything this test asks for: what stops the requests
-// is not policy.
+// a09Policy permits everything this test asks for and trusts every
+// destination: what stops the requests is neither policy nor the taint rule.
 const a09Policy = `{
   "version": 1,
+  "trusted": [{"host": "*"}],
   "rules": [
     {"id": "anything-http", "world": "home", "scheme": "http", "host": "*", "path": "/**", "decision": "allow"},
     {"id": "anything-https", "world": "home", "scheme": "https", "host": "*", "path": "/**", "decision": "allow"}
