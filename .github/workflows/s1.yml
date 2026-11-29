@@ -31,10 +31,18 @@ jobs:
       - name: tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq virtiofsd
+          sudo apt-get install -y -qq virtiofsd strace
           dpkg -L virtiofsd | grep -E 'virtiofsd$'
           /usr/libexec/virtiofsd --version
       - name: build and fetch
         run: make build rootfs microvm
       - name: probe
         run: sudo -E env "PATH=$PATH" go test -count=1 -v -timeout 10m -run 'TestS1Probe_' ./test/acceptance/
+      - name: probe under strace
+        run: |
+          sudo -E env "PATH=$PATH" S1_STRACE=1 go test -count=1 -v -timeout 10m -run 'TestS1Probe_' ./test/acceptance/ 2>&1 | grep -v -E '^\s+(stdout|stderr|exit|\[ )|guest\$|^\s{10,}' | tail -n 700
+          echo "--- host facts ---"
+          uname -r; nproc; free -m | sed -n 2p; ulimit -n; ulimit -Hn; cat /proc/sys/fs/nr_open
+          ls -l /dev/kvm /dev/net/tun; id; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null
+          /usr/libexec/virtiofsd --version; ldd /usr/libexec/virtiofsd; ls -l /usr/libexec/virtiofsd
+          ls -ld /mnt /tmp /media /srv /opt; findmnt -t proc; strace -V | head -1

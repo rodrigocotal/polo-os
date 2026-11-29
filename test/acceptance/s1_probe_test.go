@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -158,7 +159,7 @@ func TestS1Probe_BootOneVM(t *testing.T) {
 
 	// virtiofsd, for this first try as plain root.
 	vfsLog, _ := os.Create(filepath.Join(dir, "virtiofsd.log"))
-	vfsd := exec.Command(virtiofsd, "--socket-path="+filepath.Join(dir, "fs.sock"), "--shared-dir="+filepath.Join(dir, "root"), "--cache=never", "--xattr", "--log-level=info")
+	vfsd := traced(dir, "virtiofsd", virtiofsd, "--socket-path="+filepath.Join(dir, "fs.sock"), "--shared-dir="+filepath.Join(dir, "root"), "--cache=never", "--xattr", "--log-level=info")
 	vfsd.Stdout, vfsd.Stderr = vfsLog, vfsLog
 	if err := vfsd.Start(); err != nil {
 		t.Fatal(err)
@@ -194,7 +195,7 @@ func TestS1Probe_BootOneVM(t *testing.T) {
 	}
 	chLog, _ := os.Create(filepath.Join(dir, "hypervisor.log"))
 	vsockPath := filepath.Join(dir, "vsock.sock")
-	ch := exec.Command(assets.Hypervisor,
+	ch := traced(dir, "hypervisor", assets.Hypervisor,
 		"--kernel", assets.Kernel,
 		"--initramfs", filepath.Join(dir, "initramfs"),
 		"--cmdline", "console=ttyS0 panic=-1",
@@ -220,6 +221,11 @@ func TestS1Probe_BootOneVM(t *testing.T) {
 		t.Logf("--- guest console (last lines) ---\n%s", tail(filepath.Join(dir, "console.log"), 60))
 		t.Logf("--- hypervisor ---\n%s", tail(filepath.Join(dir, "hypervisor.log"), 30))
 		t.Logf("--- virtiofsd ---\n%s", tail(filepath.Join(dir, "virtiofsd.log"), 30))
+		for _, name := range []string{"virtiofsd", "hypervisor"} {
+			if sum := traceSummary(filepath.Join(dir, name+".strace")); sum != "" {
+				t.Logf("--- what %s asked the kernel for ---\n%s", name, sum)
+			}
+		}
 	}()
 
 	// Wait for the init to listen, then configure it.
@@ -295,4 +301,76 @@ func TestS1Probe_BootOneVM(t *testing.T) {
 		sys := st.Sys().(*syscall.Stat_t)
 		t.Logf("on the host, the file made by the guest's root is owned by %d:%d", sys.Uid, sys.Gid)
 	}
+}
+
+// traced returns a command, run under strace when S1_STRACE is set. The
+// trace is what tells which files and system calls a sandbox for the
+// program has to allow.
+func traced(dir, name, path string, args ...string) *exec.Cmd {
+	if os.Getenv("S1_STRACE") == "" {
+		return exec.Command(path, args...)
+	}
+	calls := "trace=%file,socket,socketpair,connect,bind,listen,unshare,setns,mount,umount2,pivot_root,chroot,capset,capget,prctl,prlimit64,setrlimit,seccomp,clone,clone3,execve,memfd_create,setuid,setgid,setgroups,setresuid,setresgid,setfsuid,setfsgid,mknodat,mlock,mlock2,madvise,landlock_create_ruleset,io_uring_setup,userfaultfd,perf_event_open,bpf"
+	full := append([]string{"-f", "--seccomp-bpf", "-o", filepath.Join(dir, name+".strace"), "-e", calls, "--", path}, args...)
+	return exec.Command("strace", full...)
+}
+
+var (
+	traceLineRE = regexp.MustCompile(`^\d+\s+([a-z_0-9]+)\((.*)$`)
+	tracePathRE = regexp.MustCompile(`"((?:/|\.)[^"]*)"`)
+)
+
+// traceSummary reduces an strace output to one line per distinct call and
+// path, with how often it was made and how the first one ended.
+func traceSummary(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	type entry struct {
+		count int
+		first string
+	}
+	seen := map[string]*entry{}
+	var order []string
+	for _, line := range strings.Split(string(data), "\n") {
+		m := traceLineRE.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		key := m[1]
+		if p := tracePathRE.FindStringSubmatch(m[2]); p != nil {
+			key += " " + p[1]
+		} else if m[1] == "madvise" || m[1] == "prctl" || m[1] == "clone" || m[1] == "clone3" || m[1] == "capget" {
+			// Too many distinct arguments to list; the name is enough.
+			if len(m[2]) > 24 {
+				key += " " + m[2][:24]
+			}
+		} else {
+			rest := m[2]
+			if len(rest) > 110 {
+				rest = rest[:110]
+			}
+			key += " " + rest
+		}
+		if e := seen[key]; e != nil {
+			e.count++
+			continue
+		}
+		result := ""
+		if i := strings.LastIndex(line, " = "); i >= 0 {
+			result = line[i+3:]
+		}
+		seen[key] = &entry{count: 1, first: result}
+		order = append(order, key)
+	}
+	var b strings.Builder
+	for i, key := range order {
+		if i >= 400 {
+			fmt.Fprintf(&b, "... and %d more\n", len(order)-i)
+			break
+		}
+		fmt.Fprintf(&b, "%4dx %s  => %s\n", seen[key].count, key, seen[key].first)
+	}
+	return b.String()
 }
