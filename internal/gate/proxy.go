@@ -351,6 +351,9 @@ func (g *Gate) Do(ctx context.Context, req *Request, v Verdict) (*http.Response,
 	guardResponse(resp, guards)
 	// The request went out: that ends a row of denials.
 	g.noteForwarded(req.World)
+	// The world is about to receive what this destination sent. Label it
+	// first, so that the label is in place before the first byte arrives.
+	g.labelFor(req)
 	if _, rerr := g.cfg.Record.Append("gate.response", req.World, map[string]any{
 		"decision_seq": v.Seq, "status": int64(resp.StatusCode), "host": req.Host,
 	}); rerr != nil {
@@ -392,4 +395,19 @@ func (g *Gate) writeUpstreamError(w http.ResponseWriter, req *Request, v Verdict
 		"detail": "upstream: " + detail,
 		"next":   next,
 	})
+}
+
+// labelFor puts the taint labels on a world that a response from the
+// request's destination calls for: "untrusted" unless the owner's policy
+// marks the destination trusted, "private" for a private connector.
+func (g *Gate) labelFor(req *Request) {
+	if g.cfg.Label == nil {
+		return
+	}
+	if !g.cfg.Policy().Trusts(req.Host, req.Port) {
+		g.cfg.Label(req.World, LabelUntrusted, "a response from "+req.Host+", which the policy does not mark trusted")
+	}
+	if req.Private {
+		g.cfg.Label(req.World, LabelPrivate, "a response from the private connector "+req.Connector)
+	}
 }

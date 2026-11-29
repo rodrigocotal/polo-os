@@ -23,7 +23,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M3 Gatekeeper | done |
 | M4 Vault and surrogates | done |
 | M5 Approvals and grants | done |
-| M6 Taint and quarantine | not started |
+| M6 Taint and quarantine | done |
 | M7 Connectors, outbox, journal | not started |
 | M8 Agent API and demo | not started |
 | M9 Close out | not started |
@@ -264,6 +264,48 @@ is only visible to someone who kept a later head.
   task is its whole life. There is no task model beyond that in this slice.
 - A world may have 32 approvals waiting; more are refused as denials.
 
+### M6 Taint and quarantine
+
+**Built.**
+
+- Labels are kept per world by `polod`. The gatekeeper labels a world
+  `untrusted` when a response from a destination the policy does not mark
+  trusted is about to be handed to it (before the first byte), and `private`
+  for a response from a private connector. Each new label is written to the
+  record with its cause.
+- While a world is `untrusted`, an "allow" from policy becomes "ask", except
+  `GET` and `HEAD` to trusted destinations. Grants still apply. Denials stay
+  denials. The owner sees the world's labels on the approval.
+- Labels are stored with every checkpoint, inherited by a fork from the
+  checkpoint it is made from, restored by rollback (so a rollback to a
+  checkpoint taken before the label clears it, and going back to a later one
+  brings it back), and carried to the parent by a merge. Nothing a world can
+  reach removes a label.
+- Quarantine forks: `POST /v1/forks` on the agent API creates and starts a
+  fork with no surrogates (a secret cannot be bound to it either) and a
+  read-only policy (only `GET` and `HEAD`, where policy allows them; anything
+  that would need the owner is denied, since a quarantine fork cannot put
+  prompts in front of the owner). The fork hands in one JSON result with
+  `POST /v1/result`; `polod` checks it against the schema the parent
+  supplied; the parent fetches it with `GET /v1/forks/NAME`.
+- `internal/schema`: the result schema, a strict subset of JSON Schema in
+  which every field needs a type and a bound. A result of typed, bounded
+  fields (and at most 4096 bits in total) does not label the parent; a schema
+  with a free-text field, or room for more, labels the parent `untrusted`
+  when it fetches the result.
+- Acceptance tests A13.
+
+**Cut, and why.**
+
+- `private` has no effect on decisions by itself in this slice. It is
+  tracked, shown to the owner on approvals, stored with checkpoints,
+  inherited by forks and carried by merges and fork results.
+- A quarantine fork that has read untrusted content cannot fetch from other
+  untrusted destinations afterwards (that would need the owner). A task that
+  needs several untrusted pages needs several forks.
+- The agent asks for quarantine forks only. Ordinary forks are made by the
+  owner (`polo world fork`).
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -282,7 +324,8 @@ is only visible to someone who kept a later head.
 | A10 Surrogates | PASS |
 | A11 Grants | PASS |
 | A12 Circuit breaker | PASS |
-| A13 to A15 | no tests yet |
+| A13 Taint | PASS (the `private` label is exercised from M7 on) |
+| A14, A15 | no tests yet |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |
 
 ## Delegation

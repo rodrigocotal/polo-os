@@ -85,6 +85,7 @@ type Daemon struct {
 	alerts *alertStore
 	vault  *vault.Vault
 	grants *grants.Store
+	forks  *forkStore
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.
@@ -193,6 +194,9 @@ func (d *Daemon) start() error {
 	if err != nil {
 		return fmt.Errorf("grants: %w", err)
 	}
+	if d.forks, err = loadForks(filepath.Join(d.cfg.StateDir, "forks.json")); err != nil {
+		return err
+	}
 	d.gate, err = gate.New(gate.Config{
 		KeyDir:    filepath.Join(d.cfg.StateDir, "keys"),
 		StatePath: filepath.Join(d.cfg.StateDir, "breakers.json"),
@@ -203,6 +207,7 @@ func (d *Daemon) start() error {
 		API:       d.agentAPI,
 		Vault:     d.vault,
 		Approvals: approver{d},
+		Label:     d.label,
 		Log:       d.log,
 	})
 	if err != nil {

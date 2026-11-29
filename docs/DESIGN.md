@@ -406,16 +406,38 @@ inside and cannot be asked to label itself.
 
 - A world gains the label `untrusted` when it receives a response from a
   destination that policy does not mark trusted, and `private` when it
-  receives one from a connector marked private.
+  receives one from a connector marked private. The label is set before the
+  first byte of the response reaches the world, and recorded with its cause.
 - While a world is `untrusted`, every "allow" from policy becomes "ask",
   except `GET` and `HEAD` to trusted destinations. Explicit grants still
-  apply.
+  apply. A deny stays a deny.
 - Labels are stored with checkpoints, inherited by forks, and cleared only by
-  rolling back to a checkpoint taken before the label.
-- A **quarantine fork** has no surrogates and a read-only policy. Its result
-  returns to the parent as JSON checked against a schema the parent supplied.
-  A result made only of typed, bounded fields does not label the parent
-  `untrusted`. Any free-text field does.
+  rolling back to a checkpoint taken before the label. A merge carries the
+  fork's labels to the parent, because the files it brings may contain what
+  the fork read. Nothing a world can reach removes a label.
+- `private` is tracked, shown to the owner on every approval, and carried the
+  same way. It does not change decisions by itself in this slice.
+
+A **quarantine fork** is how an agent reads something it does not trust. The
+agent asks for one on the agent API, with a task and a result schema. The fork
+is a copy of the world with
+
+- **no surrogates**: none in its environment or files, and none can be bound;
+- **a read-only policy**: only `GET` and `HEAD`, where the policy allows them.
+  Once the fork is `untrusted` it can still read from trusted destinations;
+  anything that would need the owner is denied, because a fork that is
+  expected to be turned does not get to put prompts in front of the owner.
+
+Its result returns to the parent as JSON checked against the schema the parent
+supplied. The schema language is a strict subset of JSON Schema in which every
+field has a type and a bound and objects have no unnamed properties.
+
+- A result made only of typed, bounded fields (booleans, integers and numbers
+  with limits, choices from a list the parent wrote, bounded arrays and
+  objects of these; at most 4096 bits in total) does not label the parent
+  `untrusted`.
+- Any free-text field does: the parent is labelled when it fetches the
+  result, before the result is written to it.
 
 ## 9. Connectors, outbox, journal
 

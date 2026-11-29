@@ -129,16 +129,8 @@ func (d *Daemon) ownerWorldDiscard(r *http.Request) (any, error) {
 	if err := d.needWorlds(); err != nil {
 		return nil, err
 	}
-	name := r.PathValue("name")
-	if err := d.worlds.Discard(name); err != nil {
+	if err := d.discardWorld(r.PathValue("name")); err != nil {
 		return nil, worldErr(err)
-	}
-	d.gate.Forget(name)
-	if err := d.vault.UnbindWorld(name); err != nil {
-		return nil, err
-	}
-	if err := d.grants.ForgetWorld(name); err != nil {
-		return nil, err
 	}
 	return nil, nil
 }

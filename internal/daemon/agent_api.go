@@ -48,6 +48,11 @@ func (d *Daemon) agentAPI(worldName string) http.Handler {
 		agentJSON(w, http.StatusOK, map[string]any{"grants": d.agentGrants(worldName)})
 	})
 	mux.HandleFunc("POST /v1/grants/{id}/delegate", func(w http.ResponseWriter, r *http.Request) { d.agentDelegate(w, r, worldName) })
+	mux.HandleFunc("POST /v1/forks", func(w http.ResponseWriter, r *http.Request) { d.agentForkCreate(w, r, worldName) })
+	mux.HandleFunc("GET /v1/forks", func(w http.ResponseWriter, r *http.Request) { d.agentForkList(w, r, worldName) })
+	mux.HandleFunc("GET /v1/forks/{name}", func(w http.ResponseWriter, r *http.Request) { d.agentForkGet(w, r, worldName) })
+	mux.HandleFunc("DELETE /v1/forks/{name}", func(w http.ResponseWriter, r *http.Request) { d.agentForkDelete(w, r, worldName) })
+	mux.HandleFunc("POST /v1/result", func(w http.ResponseWriter, r *http.Request) { d.agentResult(w, r, worldName) })
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		agentError(w, http.StatusNotFound, "no such endpoint in the agent API",
 			"GET http://"+world.GateHost+"/v1/rules describes what this world may do.")

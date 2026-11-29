@@ -143,9 +143,13 @@ func (d *Daemon) worldRunFiles(worldName string) map[string]world.RunFile {
 		"note":    "These are surrogate tokens. Each works only from this world, towards its host, in its header. The gatekeeper puts the real value in.",
 		"secrets": surrogates,
 	}, "", "  ")
-	return map[string]world.RunFile{
+	files := map[string]world.RunFile{
 		"polod/secrets.json": {Content: string(data) + "\n", Mode: 0o600},
 	}
+	for name, f := range d.forkRunFiles(worldName) {
+		files[name] = f
+	}
+	return files
 }
 
 // maskTokens replaces surrogate tokens in text that is about to be recorded

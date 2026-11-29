@@ -71,8 +71,18 @@ type Config struct {
 	// Approvals is how the owner is asked and where grants are kept. It
 	// may be nil, in which case an "ask" stays unanswered.
 	Approvals Approvals
-	Log       *log.Logger
+	// Label puts a taint label on a world. The gatekeeper calls it when a
+	// response is about to be handed to the world, before the first byte.
+	Label func(world, label, cause string)
+	Log   *log.Logger
 }
+
+// Taint labels and world kinds the gatekeeper knows.
+const (
+	LabelUntrusted = "untrusted"
+	LabelPrivate   = "private"
+	kindQuarantine = "quarantine"
+)
 
 // Approvals is the gatekeeper's view of the owner's decisions.
 type Approvals interface {
@@ -217,6 +227,9 @@ type Request struct {
 	Via       string
 	Connector string
 	Action    string
+	// Private is set for a call to a connector the owner marked private:
+	// its response labels the world that receives it.
+	Private bool
 
 	// invalid is set when what the world sent is not an acceptable request.
 	invalid string
@@ -259,6 +272,8 @@ const (
 	CauseUnknownWorld = "unknown_world"
 	CauseNoRecord     = "record_unavailable"
 	CauseQueueFull    = "approval_queue_full"
+	CauseReadOnly     = "quarantine_read_only"
+	CauseCannotAsk    = "quarantine_cannot_ask"
 )
 
 // Verdict is the gatekeeper's decision on one request.
@@ -289,6 +304,10 @@ func nextStep(v Verdict) string {
 	case CauseApproval:
 		return "The owner has been asked on a separate channel. Wait for the decision (GET http://gate.polo.internal/v1/approvals/" + v.ApprovalID +
 			") and then send the same request again."
+	case CauseReadOnly:
+		return "This world is a quarantine fork. It may read (GET and HEAD) what the policy allows and nothing else. Hand your result to the world that asked for it: POST http://gate.polo.internal/v1/result."
+	case CauseCannotAsk:
+		return "This request would need the owner's approval, and a quarantine fork cannot ask the owner. Work with what you have and hand in your result: POST http://gate.polo.internal/v1/result."
 	case CauseQueueFull:
 		return "This world already has as many approvals waiting as the owner will be shown. Stop asking and wait for the owner to decide."
 	case CausePaused:
@@ -336,6 +355,9 @@ func WriteRefusal(w http.ResponseWriter, req *Request, v Verdict) {
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("X-Gate-Decision", v.Decision)
+	// The cause is repeated in a header for requests whose answer has no
+	// body (HEAD).
+	h.Set("X-Gate-Cause", v.Cause)
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusForbidden)
@@ -417,7 +439,14 @@ func (g *Gate) evaluate(req *Request) Verdict {
 		return *misuse
 	}
 
-	res := g.cfg.Policy().Decide(policy.Query{
+	readOnly := req.Method == http.MethodGet || req.Method == http.MethodHead
+	if info.Kind == kindQuarantine && !readOnly {
+		return Verdict{Decision: policy.Deny, Cause: CauseReadOnly,
+			Detail: fmt.Sprintf("world %s is a quarantine fork: it may only read, and %s is not a read", req.World, req.Method)}
+	}
+
+	pol := g.cfg.Policy()
+	res := pol.Decide(policy.Query{
 		World: info.Policy, Scheme: req.Scheme, Host: req.Host, Port: req.Port, Method: req.Method, Path: req.Path,
 	})
 	target := fmt.Sprintf("%s %s", req.Method, req.URL())
@@ -432,7 +461,25 @@ func (g *Gate) evaluate(req *Request) Verdict {
 		return g.ask(req, info, Verdict{Decision: policy.Ask, Cause: CauseApproval, Rule: res.Rule,
 			Detail: fmt.Sprintf("policy rule %s requires the owner's approval for %s", res.Rule, clip(target, 300))})
 	}
+	// The taint rule. A world that has read untrusted content may have been
+	// turned by it, so nothing is allowed automatically any more, except
+	// reading from destinations the owner trusts. The owner is asked
+	// instead; grants the owner has already given still apply.
+	if hasLabel(info.Labels, LabelUntrusted) && !(readOnly && pol.Trusts(req.Host, req.Port)) {
+		return g.ask(req, info, Verdict{Decision: policy.Ask, Cause: CauseApproval, Rule: res.Rule,
+			Detail: fmt.Sprintf("world %s is untrusted (it has read content from a destination that is not marked trusted), so policy rule %s no longer allows %s automatically",
+				req.World, res.Rule, clip(target, 300))})
+	}
 	return g.checkDestination(req, Verdict{Decision: policy.Allow, Rule: res.Rule})
+}
+
+func hasLabel(labels []string, label string) bool {
+	for _, l := range labels {
+		if l == label {
+			return true
+		}
+	}
+	return false
 }
 
 // ask handles a request that needs the owner. If the owner has already said
@@ -440,6 +487,11 @@ func (g *Gate) evaluate(req *Request) Verdict {
 // grant is used. Otherwise the request is filed for the owner, on the owner
 // socket, and refused for now.
 func (g *Gate) ask(req *Request, info WorldInfo, v Verdict) Verdict {
+	if info.Kind == kindQuarantine {
+		// A quarantine fork is expected to be turned. It does not get to
+		// put prompts in front of the owner.
+		return Verdict{Decision: policy.Deny, Cause: CauseCannotAsk, Rule: v.Rule, Detail: v.Detail}
+	}
 	if g.cfg.Approvals == nil {
 		return v
 	}
