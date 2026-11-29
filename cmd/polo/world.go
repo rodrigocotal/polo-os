@@ -9,6 +9,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -30,6 +32,7 @@ func init() {
 		command{path: "world merge", args: "FORK", short: "apply a fork's changes to its parent; refused on conflict", run: worldMerge},
 		command{path: "world discard", args: "NAME", short: "delete a world", run: worldDiscard},
 		command{path: "world hash", args: "NAME", short: "hash a world's whole file tree", run: worldHash},
+		command{path: "world put", args: "NAME FILE DEST [--mode 0755]", short: "copy a file from the host into a world", run: worldPut},
 	)
 }
 
@@ -479,4 +482,159 @@ func worldHash(c *cli, args []string) error {
 	}
 	fmt.Fprintf(c.stdout, "%s  %s (%d entries)\n", out.TreeHash, name, out.Entries)
 	return nil
+}
+
+func worldPut(c *cli, args []string) error {
+	fs := flag.NewFlagSet("world put", flag.ContinueOnError)
+	mode := fs.String("mode", "0644", "permission bits of the file inside the world")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 3 {
+		return usagef("a world name, a host file and a destination path are required")
+	}
+	f, err := os.Open(pos[1])
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	q := url.Values{"path": {pos[2]}, "mode": {*mode}}
+	resp, err := c.client.Raw(context.Background(), "PUT", "/v1/worlds/"+pos[0]+"/files?"+q.Encode(), f)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(out)
+		return nil
+	}
+	fmt.Fprintf(c.stdout, "put %s into %s as %s (%v bytes, sha256 %v)\n", pos[1], pos[0], pos[2], out["size"], out["sha256"])
+	return nil
+}
+
+func init() {
+	register(
+		command{path: "world resume", args: "NAME", short: "lift a pause of a world's egress (circuit breaker)", run: worldResume},
+		command{path: "policy set", args: "FILE", short: "replace the policy with the rules in FILE", run: policySet},
+		command{path: "policy show", short: "print the current policy", run: policyShow},
+		command{path: "alerts list", short: "list what polod raised for the owner", run: alertsList},
+		command{path: "gate ca", short: "print the certificate of the install's authority", run: gateCA},
+	)
+}
+
+func worldResume(c *cli, args []string) error {
+	name, err := oneName(args)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		WasPaused bool   `json:"was_paused"`
+		Reason    string `json:"reason"`
+	}
+	var raw json.RawMessage
+	if err := c.client.Call("POST", "/v1/worlds/"+name+"/resume", nil, &raw); err != nil {
+		return err
+	}
+	if c.json {
+		var v any
+		json.Unmarshal(raw, &v)
+		c.printJSON(v)
+		return nil
+	}
+	json.Unmarshal(raw, &out)
+	if out.WasPaused {
+		fmt.Fprintf(c.stdout, "resumed egress of %s (it was paused: %s)\n", name, out.Reason)
+	} else {
+		fmt.Fprintf(c.stdout, "egress of %s was not paused; its denial counts are reset\n", name)
+	}
+	return nil
+}
+
+func policySet(c *cli, args []string) error {
+	if len(args) != 1 {
+		return usagef("a policy file is required")
+	}
+	f, err := os.Open(args[0])
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	resp, err := c.client.Raw(context.Background(), "PUT", "/v1/policy", f)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(out)
+		return nil
+	}
+	fmt.Fprintf(c.stdout, "policy set: %v rules, %v trusted destinations\n", out["rules"], out["trusted"])
+	return nil
+}
+
+func policyShow(c *cli, args []string) error {
+	if len(args) != 0 {
+		return usagef("policy show takes no arguments")
+	}
+	var out any
+	if err := c.client.Call("GET", "/v1/policy", nil, &out); err != nil {
+		return err
+	}
+	c.printJSON(out)
+	return nil
+}
+
+func alertsList(c *cli, args []string) error {
+	if len(args) != 0 {
+		return usagef("alerts list takes no arguments")
+	}
+	var out struct {
+		Alerts []struct {
+			ID     string `json:"id"`
+			Time   string `json:"time"`
+			World  string `json:"world"`
+			Kind   string `json:"kind"`
+			Reason string `json:"reason"`
+		} `json:"alerts"`
+	}
+	var raw json.RawMessage
+	if err := c.client.Call("GET", "/v1/alerts", nil, &raw); err != nil {
+		return err
+	}
+	if c.json {
+		var v any
+		json.Unmarshal(raw, &v)
+		c.printJSON(v)
+		return nil
+	}
+	json.Unmarshal(raw, &out)
+	for _, a := range out.Alerts {
+		fmt.Fprintf(c.stdout, "%-6s %s  %-10s %-14s %s\n", a.ID, a.Time, a.World, a.Kind, printable(a.Reason))
+	}
+	if len(out.Alerts) == 0 {
+		fmt.Fprintln(c.stdout, "no alerts")
+	}
+	return nil
+}
+
+func gateCA(c *cli, args []string) error {
+	if len(args) != 0 {
+		return usagef("gate ca takes no arguments")
+	}
+	resp, err := c.client.Raw(context.Background(), "GET", "/v1/gate/ca", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(c.stdout, resp.Body)
+	return err
 }

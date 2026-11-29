@@ -13,10 +13,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"polo/internal/gate"
 	"polo/internal/ownerapi"
+	"polo/internal/policy"
 	"polo/internal/record"
 	"polo/internal/rootfs"
 	"polo/internal/version"
@@ -74,6 +77,10 @@ type Daemon struct {
 	// worlds is nil when no base image is available; worldsWhy says why.
 	worlds    *world.Manager
 	worldsWhy string
+
+	gate   *gate.Gate
+	policy atomic.Pointer[policy.Policy]
+	alerts *alertStore
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.
@@ -166,6 +173,25 @@ func (d *Daemon) start() error {
 		return err
 	}
 
+	if err := d.loadPolicy(); err != nil {
+		return err
+	}
+	if d.alerts, err = loadAlerts(filepath.Join(d.cfg.StateDir, "alerts.json")); err != nil {
+		return err
+	}
+	d.gate, err = gate.New(gate.Config{
+		KeyDir:    filepath.Join(d.cfg.StateDir, "keys"),
+		StatePath: filepath.Join(d.cfg.StateDir, "breakers.json"),
+		Record:    d.rec,
+		Policy:    d.currentPolicy,
+		World:     d.worldInfo,
+		Alert:     d.raiseAlert,
+		API:       d.agentAPI,
+		Log:       d.log,
+	})
+	if err != nil {
+		return fmt.Errorf("gatekeeper: %w", err)
+	}
 	if err := d.startWorlds(); err != nil {
 		return err
 	}
@@ -192,7 +218,8 @@ func (d *Daemon) startWorlds() error {
 		Dir:         filepath.Join(d.cfg.StateDir, "worlds"),
 		LayerDir:    filepath.Join(d.cfg.StateDir, "layers"),
 		BaseDir:     base,
-		SystemFiles: world.DefaultSystemFiles(),
+		SystemFiles: d.systemFiles(),
+		Network:     d.gate,
 		CgroupName:  d.cfg.CgroupName,
 		// The init of a world is this same binary. It is reached through
 		// /proc/self/exe because the world's user cannot search the
@@ -233,6 +260,7 @@ func (d *Daemon) routes() {
 	d.mux.HandleFunc("GET /v1/status", handler(d.ownerStatus))
 	d.logRoutes()
 	d.worldRoutes()
+	d.gateRoutes()
 }
 
 func (d *Daemon) ownerStatus(r *http.Request) (any, error) {
@@ -249,4 +277,16 @@ func (d *Daemon) ownerStatus(r *http.Request) (any, error) {
 			"key":  head.Key,
 		},
 	}, nil
+}
+
+// systemFiles are the files every world gets on top of the base image: how
+// to find the gate, and the certificate of the install's authority as the
+// world's whole trust store. A world trusts the gatekeeper and nobody else,
+// because everything it reaches, it reaches through the gatekeeper.
+func (d *Daemon) systemFiles() map[string]world.SystemFile {
+	files := world.DefaultSystemFiles()
+	cert := d.gate.CA().CertPEM()
+	files["etc/ssl/certs/ca-certificates.crt"] = world.SystemFile{Mode: 0o644, Content: cert}
+	files["usr/local/share/ca-certificates/gate.crt"] = world.SystemFile{Mode: 0o644, Content: cert}
+	return files
 }

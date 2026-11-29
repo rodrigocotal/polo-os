@@ -23,8 +23,58 @@ type Bed struct {
 	BinDir    string // built binaries
 	RootfsDir string // directory with the pinned base image tarball
 
-	mu  sync.Mutex
-	seq int
+	// The outside, started by StartOutside.
+	DNS  *DNS
+	CA   *OutsideCA
+	Web  *Service // fakeweb at WebIP: web.example.test and docs.example.test
+	Evil *Service // fakeweb at OtherIP: evil.example.test, a host no policy allows
+
+	mu      sync.Mutex
+	seq     int
+	outside sync.Once
+	outErr  error
+}
+
+// Names of the outside, as the fake resolver knows them.
+const (
+	WebHost  = "web.example.test"  // fakeweb; policy decides what is allowed
+	DocsHost = "docs.example.test" // the same fakeweb under a name policies mark as trusted
+	MailHost = "mail.example.test" // fakemail
+	EvilHost = "evil.example.test" // a second fakeweb that nobody should reach
+)
+
+// StartOutside brings up the sandbox's outside once: the fake resolver, the
+// certificate authority of the fake services, and two fakeweb instances.
+func (b *Bed) StartOutside() error {
+	b.outside.Do(func() {
+		var err error
+		fail := func(e error) { b.outErr = e }
+		if b.DNS, err = StartDNS(DNSIP + ":53"); err != nil {
+			fail(err)
+			return
+		}
+		if err = b.useResolver(DNSIP); err != nil {
+			fail(err)
+			return
+		}
+		b.DNS.Set(WebHost, WebIP)
+		b.DNS.Set(DocsHost, WebIP)
+		b.DNS.Set(MailHost, MailIP)
+		b.DNS.Set(EvilHost, OtherIP)
+		if b.CA, err = NewCA(filepath.Join(b.Dir, "outside-ca"), "Outside Test CA"); err != nil {
+			fail(err)
+			return
+		}
+		if b.Web, err = b.StartFakeWeb(b.CA, WebIP, WebHost, DocsHost); err != nil {
+			fail(err)
+			return
+		}
+		if b.Evil, err = b.StartFakeWeb(b.CA, OtherIP, EvilHost); err != nil {
+			fail(err)
+			return
+		}
+	})
+	return b.outErr
 }
 
 // Bin returns the path of a built binary.
@@ -85,6 +135,11 @@ func (d *Daemon) environ() []string {
 	}
 	if d.Bed.RootfsDir != "" {
 		env = append(env, "POLO_ROOTFS_DIR="+d.Bed.RootfsDir)
+	}
+	if d.Bed.CA != nil {
+		// polod trusts the fake services' authority the way a host trusts
+		// the public web's: through its trust store.
+		env = append(env, "SSL_CERT_FILE="+d.Bed.CA.Bundle)
 	}
 	return append(env, d.Env...)
 }
@@ -251,13 +306,22 @@ const (
 	SpareIP2 = "203.0.113.20"
 )
 
+// Addresses the gatekeeper must never connect to. The sandbox has them, with
+// listeners behind them, so that a test can tell "the gatekeeper refused"
+// from "nothing was there".
+const (
+	PrivateIP   = "10.0.0.5"
+	LinkLocalIP = "169.254.10.10"
+	MetadataIP  = "169.254.169.254"
+)
+
 // setupNetwork gives the sandbox its "outside": the loopback interface of
 // the sandbox's own network namespace carries the addresses above.
 func (b *Bed) setupNetwork() error {
 	if err := netcfg.LinkUp("lo"); err != nil {
 		return err
 	}
-	for _, ip := range []string{WebIP, MailIP, DNSIP, OtherIP, SpareIP, SpareIP2} {
+	for _, ip := range []string{WebIP, MailIP, DNSIP, OtherIP, SpareIP, SpareIP2, PrivateIP, LinkLocalIP, MetadataIP} {
 		if err := netcfg.AddAddr("lo", net.ParseIP(ip), 32); err != nil {
 			return err
 		}

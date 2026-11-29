@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"polo/internal/gate"
 	"polo/internal/world"
 )
 
@@ -28,6 +31,33 @@ func (d *Daemon) worldRoutes() {
 	d.mux.HandleFunc("GET /v1/worlds/{name}/diff", handler(d.ownerWorldDiff))
 	d.mux.HandleFunc("POST /v1/worlds/{name}/merge", handler(d.ownerWorldMerge))
 	d.mux.HandleFunc("GET /v1/worlds/{name}/hash", handler(d.ownerWorldHash))
+	d.mux.HandleFunc("PUT /v1/worlds/{name}/files", handler(d.ownerWorldPut))
+}
+
+// maxPutFile bounds a file the owner copies into a world.
+const maxPutFile = 512 << 20
+
+// ownerWorldPut copies a file from the owner into a world.
+func (d *Daemon) ownerWorldPut(r *http.Request) (any, error) {
+	if err := d.needWorlds(); err != nil {
+		return nil, err
+	}
+	dest := r.URL.Query().Get("path")
+	if !strings.HasPrefix(dest, "/") {
+		return nil, errBadRequest("path must be absolute")
+	}
+	mode := uint64(0o644)
+	if s := r.URL.Query().Get("mode"); s != "" {
+		var err error
+		if mode, err = strconv.ParseUint(s, 8, 32); err != nil || mode > 0o777 {
+			return nil, errBadRequest("mode must be octal permission bits")
+		}
+	}
+	sum, size, err := d.worlds.PutFile(r.PathValue("name"), dest, http.MaxBytesReader(nil, r.Body, maxPutFile), fs.FileMode(mode))
+	if err != nil {
+		return nil, worldErr(err)
+	}
+	return map[string]any{"path": dest, "size": size, "sha256": sum}, nil
 }
 
 // worldErr gives world errors their HTTP status.
@@ -77,19 +107,34 @@ func (d *Daemon) ownerWorldList(r *http.Request) (any, error) {
 	return map[string]any{"worlds": d.worlds.List()}, nil
 }
 
+// worldView is a world as the owner sees it: what the manager knows plus the
+// state of its egress.
+type worldView struct {
+	world.Info
+	Egress gate.EgressState `json:"egress"`
+}
+
 func (d *Daemon) ownerWorldShow(r *http.Request) (any, error) {
 	if err := d.needWorlds(); err != nil {
 		return nil, err
 	}
 	info, err := d.worlds.Get(r.PathValue("name"))
-	return info, worldErr(err)
+	if err != nil {
+		return nil, worldErr(err)
+	}
+	return worldView{Info: info, Egress: d.gate.Egress(info.Name)}, nil
 }
 
 func (d *Daemon) ownerWorldDiscard(r *http.Request) (any, error) {
 	if err := d.needWorlds(); err != nil {
 		return nil, err
 	}
-	return nil, worldErr(d.worlds.Discard(r.PathValue("name")))
+	name := r.PathValue("name")
+	if err := d.worlds.Discard(name); err != nil {
+		return nil, worldErr(err)
+	}
+	d.gate.Forget(name)
+	return nil, nil
 }
 
 func (d *Daemon) ownerWorldStart(r *http.Request) (any, error) {

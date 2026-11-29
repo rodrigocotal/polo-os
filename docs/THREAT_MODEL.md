@@ -89,7 +89,9 @@ itself and connects to the address it checked. It does not follow redirects.
 
 - Covert channels inside allowed requests. If policy allows `GET` to a host,
   the agent can put data in the URL. Policy and taint limit where that can go;
-  they do not make an allowed destination safe.
+  they do not make an allowed destination safe. A rule with a wildcard host
+  (`*.example.com`) also lets the agent make the gatekeeper look up any name
+  below it, which is a channel to whoever runs that zone's name servers.
 - Protocols other than HTTP and HTTPS. There are none: anything else is
   refused.
 - Sites that reject interception (pinned certificates, client certificates)

@@ -20,7 +20,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M0 Repository | done |
 | M1 Record | done |
 | M2 Worlds | done |
-| M3 Gatekeeper | not started |
+| M3 Gatekeeper | done |
 | M4 Vault and surrogates | not started |
 | M5 Approvals and grants | not started |
 | M6 Taint and quarantine | not started |
@@ -130,6 +130,63 @@ is only visible to someone who kept a later head.
   their namespaces.
 - Worlds stay stopped after a restart of `polod` until the owner starts them.
 
+### M3 Gatekeeper
+
+**Built.**
+
+- `internal/policy`: the rule book. Ordered JSON rules that match on world,
+  scheme, host, port, method and path and return allow, ask or deny; the first
+  match decides and no match means deny. Unknown fields are errors.
+- `internal/gate`: the gatekeeper. Each world's proxy and agent API listeners
+  are created inside the world's network namespace and served on the host, so
+  a connection's world is known from its listener.
+  - Forward proxy for HTTP, and for HTTPS through `CONNECT` with TLS
+    interception: the gatekeeper answers the handshake with a certificate from
+    the install's own authority (created on first start; its key is a 0600
+    file in `polod`'s state and never leaves `polod`), reads the request,
+    decides, and makes its own verified TLS connection to the destination.
+    There are no blind tunnels.
+  - A refusal is HTTP 403 with a JSON body: decision, cause, detail, the
+    request as understood, and what the agent can do next.
+  - Paths that the gatekeeper and a service could read differently (encoded
+    separators or dots, dot segments, empty segments, backslashes, control
+    characters) are refused, so a path rule cannot be sidestepped.
+  - Private-address protection: the gatekeeper resolves a name itself, once,
+    and only after the request is allowed (a denied request causes no DNS
+    query); refuses loopback, private, link-local, multicast, metadata and
+    other special addresses, also when only one of several answers is special
+    or when an IPv4 address is embedded in an IPv6 one; and connects by
+    literal address to what it checked, with a second check on the socket
+    before `connect`. It never follows redirects.
+  - Circuit breaker: three denials in a row or twenty in a session pause the
+    world's egress, record it and raise an alert on the owner socket. The row
+    is broken only by a request that actually went out. The pause survives a
+    restart of `polod`; only `polo world resume` lifts it.
+- `polo policy set|show`, `polo alerts list`, `polo world resume`,
+  `polo gate ca`, `polo world put` (copy a host file into a world).
+- The world's trust store is exactly the install's authority certificate.
+- `cmd/scriptedagent fetch`: the in-world HTTP client the tests use.
+- Test fixtures: a fake resolver, a certificate authority for the fake
+  services, and launchers for `fakeweb` and `fakemail`. The sandbox binds its
+  own `/etc/resolv.conf` and `/etc/hosts`, so `polod` runs with its ordinary
+  resolver and trust-store code paths.
+- Acceptance tests A7, A8, A9 and A12. For A9 there are live servers behind
+  loopback, private, link-local and metadata addresses that `polod` could
+  reach; they accepted no connection.
+
+**Cut, and why.**
+
+- HTTP/1.1 only, towards the world and towards the outside; no protocol
+  upgrades (WebSocket). Enough for the slice, and it keeps one request equal
+  to one decision.
+- A request body is read in full before the decision and is limited to 8 MiB.
+- An "ask" is answered with a refusal that names the cause
+  `approval_required`. Approving comes with M5.
+- The agent API has `GET /v1/rules` only; the rest comes with M5 to M8.
+- Alerts are a list the owner reads (`polo alerts list`), not a pushed stream.
+- IPv6 destinations are covered by unit tests on the address rules only: the
+  build machine's kernel has no IPv6.
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -142,7 +199,12 @@ is only visible to someone who kept a later head.
 | A4 Isolation | PASS |
 | A5 Rollback | PASS |
 | A6 Forks | PASS |
-| A7 to A15 | no tests yet |
+| A7 Default deny | PASS |
+| A8 Policy and TLS | PASS |
+| A9 Private addresses | PASS |
+| A10, A11 | no tests yet |
+| A12 Circuit breaker | PASS |
+| A13 to A15 | no tests yet |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |
 
 ## Delegation
@@ -158,3 +220,10 @@ including all code on a trust boundary.
   is on no trust boundary. The main session read the result before committing
   it and changed the request log so that an entry is on disk before the
   response is sent.
+- **M2, security review of world isolation.** Task: an independent,
+  adversarial review of the namespace-mode code (`internal/worldinit`,
+  `internal/world`, `internal/netcfg`, `internal/rootfs`, the owner socket)
+  and of whether the A4 to A6 tests would catch a regression. Model asked
+  for: the session's own model (`model` left unset), the strongest available.
+  Why: reviews, and everything on a trust boundary, go to the strongest
+  model. The reviewer works on a copy and changes nothing in the repository.

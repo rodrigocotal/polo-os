@@ -383,6 +383,26 @@ func (m *Manager) List() []Info {
 	return out
 }
 
+// Root returns the world a world descends from: itself, or for a fork the
+// first ancestor that is not a fork. The owner's policy for that world
+// governs the fork too.
+func (m *Manager) Root(name string) (string, error) {
+	for depth := 0; depth < 64; depth++ {
+		w, err := m.get(name)
+		if err != nil {
+			return "", err
+		}
+		w.mu.Lock()
+		parent := w.meta.Parent
+		w.mu.Unlock()
+		if parent == "" {
+			return name, nil
+		}
+		name = parent
+	}
+	return "", errors.New("fork chain too deep")
+}
+
 // Exists reports whether a world exists.
 func (m *Manager) Exists(name string) bool {
 	_, err := m.get(name)
