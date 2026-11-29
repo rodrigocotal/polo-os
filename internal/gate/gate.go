@@ -31,6 +31,7 @@ import (
 
 	"polo/internal/policy"
 	"polo/internal/record"
+	"polo/internal/vault"
 )
 
 // Recorder is the part of the record the gatekeeper writes to.
@@ -65,7 +66,9 @@ type Config struct {
 	API func(world string) http.Handler
 	// Resolver resolves outside names. The default is the host's resolver.
 	Resolver Resolver
-	Log      *log.Logger
+	// Vault holds the real credentials. It may be nil.
+	Vault Secrets
+	Log   *log.Logger
 }
 
 // Gate is the gatekeeper.
@@ -203,6 +206,8 @@ type Request struct {
 
 	// invalid is set when what the world sent is not an acceptable request.
 	invalid string
+	// swaps are the surrogates to replace by real values on the way out.
+	swaps []swap
 	// addrs are the destination's addresses, resolved and checked when the
 	// request was allowed; resolveErr is why there are none.
 	addrs      []netip.Addr
@@ -249,6 +254,8 @@ type Verdict struct {
 	Rule     string
 	// ApprovalID names the pending approval of an "ask".
 	ApprovalID string
+	// Secret names the secret whose surrogate was misused.
+	Secret string
 	// Seq is the position of the decision in the record.
 	Seq int64
 }
@@ -269,6 +276,9 @@ func nextStep(v Verdict) string {
 		return "Too many requests from this world were denied, so its egress is paused. Only the owner can resume it. Stop sending requests and wait."
 	case CauseAddress:
 		return "The destination is a loopback, private, link-local, multicast, metadata or otherwise special address. Such addresses are never reachable from a world. Do not retry."
+	case CauseSurrogate:
+		return "A surrogate token works in one place only: the header its secret is bound to, on an HTTPS request from this world to the secret's destination. " +
+			"It is worthless anywhere else, and sending it elsewhere is refused and counted. Do not retry."
 	case CauseBadRequest:
 		return "Send an ordinary HTTP or HTTPS request: a host name, a canonical path without encoded separators or dot segments, and a standard method."
 	}
@@ -346,6 +356,16 @@ func (g *Gate) Decide(req *Request) Verdict {
 	if v.ApprovalID != "" {
 		payload["approval_id"] = v.ApprovalID
 	}
+	if v.Secret != "" {
+		// The name of the secret; never its value and never the token.
+		payload["secret"] = v.Secret
+	}
+	if v.Cause == CauseSurrogate {
+		// The surrogate may be anywhere in the request; none of it is
+		// copied into the record.
+		payload["path"], payload["query"] = redactTokens(clip(req.Path, 1024)), redactTokens(clip(req.Query, 1024))
+		delete(payload, "purpose")
+	}
 	entry, err := g.cfg.Record.Append("gate.decision", req.World, payload)
 	if err != nil {
 		g.cfg.Log.Printf("record: %v", err)
@@ -370,6 +390,9 @@ func (g *Gate) evaluate(req *Request) Verdict {
 	}
 	if req.invalid != "" {
 		return Verdict{Decision: policy.Deny, Cause: CauseBadRequest, Detail: req.invalid}
+	}
+	if misuse := g.checkSurrogates(req); misuse != nil {
+		return *misuse
 	}
 
 	res := g.cfg.Policy().Decide(policy.Query{
@@ -409,6 +432,15 @@ func (g *Gate) checkDestination(req *Request, allow Verdict) Verdict {
 		req.addrs = addrs
 	}
 	return allow
+}
+
+// redactTokens removes anything that looks like a surrogate token.
+func redactTokens(s string) string {
+	s = vault.TokenPattern.ReplaceAllString(s, "sgt_[redacted]")
+	if decoded, err := url.QueryUnescape(s); err == nil && vault.TokenPattern.MatchString(decoded) {
+		return vault.TokenPattern.ReplaceAllString(decoded, "sgt_[redacted]")
+	}
+	return s
 }
 
 func clip(s string, n int) string {

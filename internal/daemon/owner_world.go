@@ -134,6 +134,9 @@ func (d *Daemon) ownerWorldDiscard(r *http.Request) (any, error) {
 		return nil, worldErr(err)
 	}
 	d.gate.Forget(name)
+	if err := d.vault.UnbindWorld(name); err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 
@@ -305,7 +308,9 @@ func (d *Daemon) ownerWorldExec(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errConflict("world %s is not running", name))
 		return
 	}
-	shown := strings.Join(in.Argv, " ")
+	// The command is recorded as the owner typed it, except that surrogate
+	// tokens are left out: the record names secrets, it does not hold tokens.
+	shown := maskTokens(strings.Join(in.Argv, " "))
 	if len(shown) > 300 {
 		shown = shown[:300] + "…"
 	}

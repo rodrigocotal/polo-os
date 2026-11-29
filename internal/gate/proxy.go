@@ -332,11 +332,23 @@ func (g *Gate) Do(ctx context.Context, req *Request, v Verdict) (*http.Response,
 	if len(req.Body) == 0 {
 		out.Body = http.NoBody
 	}
+	// Surrogates become real values here, in the copy that leaves, and
+	// nowhere else.
+	if err := g.applySwaps(req, out.Header); err != nil {
+		return nil, err
+	}
+	guards := g.responseGuards(req)
+	if len(guards) > 0 {
+		// The response is searched for the destination's secrets, so it
+		// must arrive uncompressed.
+		out.Header.Set("Accept-Encoding", "identity")
+	}
 
 	resp, err := g.transport.RoundTrip(out)
 	if err != nil {
 		return nil, err
 	}
+	guardResponse(resp, guards)
 	// The request went out: that ends a row of denials.
 	g.noteForwarded(req.World)
 	if _, rerr := g.cfg.Record.Append("gate.response", req.World, map[string]any{

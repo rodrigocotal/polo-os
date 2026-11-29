@@ -21,7 +21,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M1 Record | done |
 | M2 Worlds | done |
 | M3 Gatekeeper | done |
-| M4 Vault and surrogates | not started |
+| M4 Vault and surrogates | done |
 | M5 Approvals and grants | not started |
 | M6 Taint and quarantine | not started |
 | M7 Connectors, outbox, journal | not started |
@@ -187,6 +187,42 @@ is only visible to someone who kept a later head.
 - IPv6 destinations are covered by unit tests on the address rules only: the
   build machine's kernel has no IPv6.
 
+### M4 Vault and surrogates
+
+**Built.**
+
+- `internal/vault`: secrets encrypted at rest with AES-256-GCM under a key in
+  a root-only file. The ciphertext is bound to the secret's name, host, port
+  and header, so an entry of the vault file cannot be re-pointed. Each secret
+  has one destination (a host and port, HTTPS only) and one header.
+- A world gets a random surrogate per secret (`sgt_` and 40 hex digits),
+  offered as an environment variable (`POLO_SECRET_<NAME>`) and in
+  `/run/polod/secrets.json`. A surrogate is bound to its world.
+- The gatekeeper looks for surrogates in every part of a request (header
+  names and values, the URL raw and decoded, the body). In the bound header
+  of an allowed HTTPS request from its own world to the bound destination,
+  the surrogate is replaced by the real value in the copy that leaves.
+  Anywhere else it is refused with cause `surrogate_misuse`, whatever policy
+  says, recorded by the secret's name, and counted by the circuit breaker.
+- Responses from a destination that has secrets are searched for those
+  secrets, and a reflected secret is replaced by the world's surrogate before
+  the response reaches the world.
+- The record never holds a secret (every value is registered with the
+  record's guard before it can be used) and never a surrogate token.
+- `polo vault put|list|rm|bind|unbind`. A secret's value is read from
+  standard input and never appears in a command line.
+- Acceptance tests A10.
+
+**Cut, and why.**
+
+- A secret travels in one request header. Credentials that belong in a URL,
+  a body or a composed value (HTTP Basic) are not supported; they would need
+  per-destination templates.
+- The response guard catches a secret reflected as it is. An encoded or
+  transformed reflection is not caught (`docs/THREAT_MODEL.md`).
+- A fork does not inherit its parent's bindings. The owner binds a secret to
+  the worlds that need it; a quarantine fork can never be bound.
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -202,7 +238,8 @@ is only visible to someone who kept a later head.
 | A7 Default deny | PASS |
 | A8 Policy and TLS | PASS |
 | A9 Private addresses | PASS |
-| A10, A11 | no tests yet |
+| A10 Surrogates | PASS |
+| A11 Grants | no tests yet |
 | A12 Circuit breaker | PASS |
 | A13 to A15 | no tests yet |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |

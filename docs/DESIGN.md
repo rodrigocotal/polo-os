@@ -334,17 +334,29 @@ survives a restart of `polod`. Only the owner can resume
 
 ## 6. Vault and surrogates
 
-Real credentials stay on the host, encrypted at rest with a key kept in a
-root-only file. Each secret is bound to a destination and to the header it
-belongs in.
+Real credentials stay on the host, encrypted at rest (AES-256-GCM) with a key
+kept in a root-only file. Each secret is bound to one destination (a host and
+port, over HTTPS) and to the request header it belongs in
+(`polo vault put NAME --host HOST`, value on standard input).
 
-A world receives a random **surrogate** per secret: a stand-in token that is
-worthless anywhere else. On an allowed request to the destination bound to the
-secret, the gatekeeper replaces the surrogate with the real value in the bound
-header. A surrogate that shows up anywhere else (another host, or the body or
-URL of any request) is denied, recorded, and counts toward the circuit
-breaker. The real value never appears in a world's files, environment or
-memory, and never in the record.
+A world receives a random **surrogate** per secret (`polo vault bind WORLD
+NAME`): a stand-in token, offered in the world's environment and under
+`/run/polod/`, that is worthless anywhere else. A surrogate belongs to one
+world; another world that presents it is refused.
+
+The gatekeeper looks for surrogates in every part of every request. On an
+allowed HTTPS request from the surrogate's own world to the secret's
+destination, with the surrogate in the secret's header, it replaces the
+surrogate with the real value in the copy that leaves. A surrogate anywhere
+else (another host, another port, plain HTTP, another header, the URL, or the
+body of any request) is denied with cause `surrogate_misuse` whatever policy
+says, recorded by the secret's name, and counts toward the circuit breaker.
+
+The real value never appears in a world's files, environment or memory, and
+never in the record: the vault registers every value with the record, which
+withholds any entry that would contain one. Responses from a destination that
+has secrets are searched for them, so that a service which echoes a credential
+does not hand it to the world; the world sees its surrogate instead.
 
 ## 7. Approvals and grants
 

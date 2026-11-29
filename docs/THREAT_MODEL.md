@@ -104,12 +104,19 @@ itself and connects to the address it checked. It does not follow redirects.
 record. A world's surrogate works only from that world, only towards the
 secret's bound destination, and only in the bound header.
 
-**Not claimed.** A turned agent can still *use* a credential through allowed
-requests to the bound destination. Surrogates stop theft of the credential,
-not misuse through the front door; misuse is what policy, approvals and taint
-are for. An outside service that reflects the credential back in a response
-would leak it to the world; the gatekeeper does not scan responses in this
-slice.
+**Not claimed.**
+
+- A turned agent can still *use* a credential through allowed requests to the
+  bound destination. Surrogates stop theft of the credential, not misuse
+  through the front door; misuse is what policy, approvals and taint are for.
+- The gatekeeper replaces a secret that a service reflects in a response as
+  it is. A service that returns it encoded or transformed (base64, a hash, a
+  different case) leaks it to the world.
+- Surrogates are looked for as they are, and in the percent-decoded URL. An
+  agent can still send a surrogate somewhere in another encoding; that gains
+  it nothing, because a surrogate is worthless outside `polod`, but it is not
+  counted as misuse.
+- A secret has one destination and travels in one header.
 
 ### 4.4 Approvals and grants
 

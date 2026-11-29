@@ -22,6 +22,7 @@ import (
 	"polo/internal/policy"
 	"polo/internal/record"
 	"polo/internal/rootfs"
+	"polo/internal/vault"
 	"polo/internal/version"
 	"polo/internal/world"
 )
@@ -81,6 +82,7 @@ type Daemon struct {
 	gate   *gate.Gate
 	policy atomic.Pointer[policy.Policy]
 	alerts *alertStore
+	vault  *vault.Vault
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.
@@ -179,6 +181,12 @@ func (d *Daemon) start() error {
 	if d.alerts, err = loadAlerts(filepath.Join(d.cfg.StateDir, "alerts.json")); err != nil {
 		return err
 	}
+	// Every real secret value is registered with the record before it can
+	// be used, so that no entry can ever contain one.
+	d.vault, err = vault.Open(filepath.Join(d.cfg.StateDir, "vault.json"), filepath.Join(d.cfg.StateDir, "keys", "vault.key"), d.rec.Forbid)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
 	d.gate, err = gate.New(gate.Config{
 		KeyDir:    filepath.Join(d.cfg.StateDir, "keys"),
 		StatePath: filepath.Join(d.cfg.StateDir, "breakers.json"),
@@ -187,6 +195,7 @@ func (d *Daemon) start() error {
 		World:     d.worldInfo,
 		Alert:     d.raiseAlert,
 		API:       d.agentAPI,
+		Vault:     d.vault,
 		Log:       d.log,
 	})
 	if err != nil {
@@ -220,6 +229,8 @@ func (d *Daemon) startWorlds() error {
 		BaseDir:     base,
 		SystemFiles: d.systemFiles(),
 		Network:     d.gate,
+		Env:         d.worldEnv,
+		RunFiles:    d.worldRunFiles,
 		CgroupName:  d.cfg.CgroupName,
 		// The init of a world is this same binary. It is reached through
 		// /proc/self/exe because the world's user cannot search the
@@ -261,6 +272,7 @@ func (d *Daemon) routes() {
 	d.logRoutes()
 	d.worldRoutes()
 	d.gateRoutes()
+	d.vaultRoutes()
 }
 
 func (d *Daemon) ownerStatus(r *http.Request) (any, error) {

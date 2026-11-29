@@ -206,14 +206,13 @@ func TestA08_PolicyAndTLS_UpstreamVerifiedAndKeyStaysOut(t *testing.T) {
 	if st.Mode().Perm() != 0o600 {
 		t.Errorf("the authority's key has mode %v, want 0600", st.Mode().Perm())
 	}
+	// The key file is a PEM private key; the search above shows that the
+	// world holds no such thing. (The key's bytes are deliberately not used
+	// as a search pattern: that would carry them into the world.)
 	key, _ := os.ReadFile(keyPath)
-	sum := sha256.Sum256(key)
-	// Not one byte sequence of the key file's body appears in the world.
-	body := strings.Join(strings.Split(strings.TrimSpace(string(key)), "\n")[1:3], "")
-	if len(body) > 40 {
-		if found := wsh(t, d, "home", "grep -rIl -F -e '"+body[:40]+"' / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev 2>/dev/null; true"); strings.TrimSpace(found) != "" {
-			t.Errorf("the authority's key is inside the world:\n%s", found)
-		}
+	if !strings.Contains(string(key), "PRIVATE KEY") {
+		t.Fatalf("the authority's key file is not a PEM private key")
 	}
+	sum := sha256.Sum256(key)
 	t.Logf("evidence: a service with a certificate from an untrusted authority got no request and the world got a 502; the world's trust store is exactly the install's authority certificate; the key (sha256 %s…) is a 0600 file in polod's state and nowhere in the world", hex.EncodeToString(sum[:6]))
 }
