@@ -1,12 +1,14 @@
 package microvm
 
 import (
+	"context"
 	"debug/elf"
 	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ProgramFiles returns the host files a program needs in order to start,
@@ -34,8 +36,11 @@ func ProgramFiles(program string) (files, env []string, err error) {
 	if !filepath.IsAbs(loader) || filepath.Clean(loader) != loader {
 		return nil, nil, fmt.Errorf("%s names the loader %q, which is not a plain absolute path", program, loader)
 	}
-	// An empty environment: the answer must not depend on polod's own.
-	list := exec.Command(loader, "--list", program)
+	// An empty environment: the answer must not depend on polod's own. And
+	// a time limit: polod waits for this before it starts.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	list := exec.CommandContext(ctx, loader, "--list", program)
 	list.Env = []string{}
 	out, err := list.Output()
 	if err != nil {

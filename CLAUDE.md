@@ -25,7 +25,8 @@ go test -count=1 -v -run 'TestA04_' ./test/...
 Layout:
 
 - `cmd/polod`, `cmd/polo`: the two binaries. Other `cmd/` directories are test
-  and demo helpers (fake services, the scripted agent, the demo runner).
+  and demo helpers (fake services, the scripted agent, the demo runner, the
+  stand-in for a taken-over host process of a VM world).
 - `internal/`: the parts of `polod`. Anything on a trust boundary lives here.
 - `test/repo`: acceptance tests A1 and A2. `test/acceptance`: A3 onwards.
   They run inside a throwaway mount, network and PID namespace.

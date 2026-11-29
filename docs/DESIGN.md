@@ -308,7 +308,9 @@ what runs the world's processes differs.
            |
            +-- file server (virtiofsd)
                  the world's unprivileged ids (0 inside = 2 000 000 outside)
-                 confined to the world's files; empty network namespace
+                 its whole filesystem: the world's files, a /proc of its
+                 own, the files of its own program (read-only)
+                 empty network namespace
 ```
 
 - **The VM monitor** is the pinned Cloud Hypervisor binary. `polod` starts
@@ -326,20 +328,34 @@ what runs the world's processes differs.
 - **The file server** is `virtiofsd`, from the host's packages. A VM cannot
   mount host directories, so something on the host has to serve the world's
   files to it, and that something does what the guest asks all day. It is
-  started through a second launcher (`polod world-fs`) in the same set of new
-  namespaces, with the id mapping of a namespace world: id 0 inside is
+  started through a second launcher (`polod world-fs`) in the same set of
+  new namespaces, with the id mapping of a namespace world: id 0 inside is
   2 000 000 outside. A file therefore has the same owner on the host in both
   modes, and a world can be checkpointed in one mode and started in the
-  other. The launcher attaches a copy of the world's root mount where the
-  unprivileged id can reach it, forbids further namespaces, cuts the
-  bounding set to what a file server needs, sets `no_new_privs` and becomes
-  `virtiofsd`, which confines itself to the world's files, drops the two
-  capabilities it needed for that, empties its bounding set and applies its
-  own system-call filter. It runs with `--cache=never`: the guest keeps no
-  copy of file data or names, because `polod` also writes to these files
-  (`polo world put`, a merge) and what it writes must be what the guest sees
-  next. That also means nothing a command has written is still only in the
-  guest when the world is frozen for a checkpoint.
+  other. The launcher makes the file server's whole filesystem, in memory: a
+  copy of the world's root mount at `/world`, a `/proc` of the file server's
+  own PID namespace, and the files of the file server's own program, each
+  one a read-only mount of that one file at the path it has on the host.
+  Which files those are is asked of the program's loader, once, when `polod`
+  starts (`internal/microvm/program.go`): the program, the loader, and the
+  libraries the loader lists; the list is in the record. The launcher makes
+  that filesystem read-only and its root with `pivot_root`, drops the host's
+  tree, and then reads its own mount table: unless that holds exactly one
+  root, the world's files, one `/proc` and one mount for each of those
+  files, it stops and the world does not start. It forbids further
+  namespaces, cuts the bounding set to what a file server needs, sets
+  `no_new_privs` and becomes `virtiofsd`. `virtiofsd` then makes `/world`
+  its root, drops the two capabilities it needed for that, empties its
+  bounding set and applies its own system-call filter. Its own change of
+  root is a second wall and not the only one: it keeps a descriptor of
+  `/proc/self/fd` open that was opened before, and a file server that the
+  guest has taken over can leave `/world` through it. What it finds then is
+  the launcher's filesystem, which holds nothing of the host but the
+  program's own files. It runs with `--cache=never`: the guest keeps no copy
+  of file data or names, because `polod` also writes to these files (`polo
+  world put`, a merge) and what it writes must be what the guest sees next.
+  That also means nothing a command has written is still only in the guest
+  when the world is frozen for a checkpoint.
 - **The link.** `polod` makes a network namespace that no process is ever
   in, creates a tap device there with the gate's address, and creates its two
   listening sockets there. The monitor is handed the tap's descriptor and
@@ -381,16 +397,21 @@ them is pinned again. `make microvm` fetches them (`tools/fetchrootfs`). At
 start `polod` reads the files, checks every one against its pin, and writes
 its own copies into its state directory; worlds are given those copies
 through open descriptors. `virtiofsd` is not pinned: it is the host's
-package, and which binary ran (path, version, SHA-256) is in the record
-under `microvm.ready`.
+package, and which binary ran (path, version, SHA-256, and the files of the
+host it is given in order to start) is in the record under `microvm.ready`.
 
 **What is trusted in this mode, and how far.** The hypervisor and KVM are
 the boundary. `virtiofsd` is trusted to keep the guest inside the world's
 files; if it failed at that, it would still be an unprivileged id with a
-handful of capabilities over the world's ids only, in a mount namespace that
-does still contain the host's file tree (readable as far as an unprivileged
-user can read it). The guest kernel and everything else in the VM are not
-trusted at all. `docs/THREAT_MODEL.md` states the claim.
+handful of capabilities over the world's ids only, with no network, in a
+filesystem that holds the world's files, a `/proc` that shows no process
+but itself, and its own program's files, read-only. Two tests put a program
+in the place of the file server and of the monitor that tries to get out,
+with no system-call filter to hold it back (`internal/world/hostjail_test.go`,
+`cmd/breakout`), and A4 in microVM mode looks at the real ones' mount
+namespaces from the namespaces' own roots. The guest kernel and everything
+else in the VM are not trusted at all. `docs/THREAT_MODEL.md` states the
+claim.
 
 **Limits, stated plainly.**
 
@@ -414,7 +435,15 @@ trusted at all. `docs/THREAT_MODEL.md` states the claim.
   modes. The test that moves a world between the modes reports what the
   file server in use does.
 - The launchers install no system-call filter of their own; the monitor and
-  the file server each install theirs.
+  the file server each install theirs. Between a file server that has been
+  taken over and the host's kernel there is that filter and nothing of this
+  project's.
+- The file server's `/proc` is a whole one, of its own PID namespace: the
+  version of `virtiofsd` used here reads a limit of the kernel there when it
+  starts, so one cut down to the process's own entries will not do. It shows
+  no other process. It does show what any unprivileged process on the host
+  can read about the kernel: its version and command line, its memory and
+  load figures.
 
 ## 5. The gatekeeper
 

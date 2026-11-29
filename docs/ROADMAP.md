@@ -37,10 +37,11 @@ on:
 
 - arm64. The hypervisor has an arm64 build and Ubuntu an arm64 kernel, but
   there are no pins for them and nothing here was run on such a host.
-- A system-call filter and a file system of its own for the file server's
-  launcher, so that a `virtiofsd` that escaped its own confinement would
-  find no host files at all. Today it would find what an unprivileged user
-  can read.
+- A system-call filter of the launchers' own for the file server and the
+  VM monitor. Today each has the filter its program installs for itself and
+  no other. And a `/proc` for the file server that shows only its own
+  entries: the `virtiofsd` used here reads one kernel limit from the whole
+  one when it starts.
 - A pinned `virtiofsd`, built from source or taken from a pinned package,
   instead of whatever the host has.
 - Resource limits on a world's cgroup, and a VM size per world instead of

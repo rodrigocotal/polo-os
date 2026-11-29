@@ -102,17 +102,26 @@ source, a serial port) and KVM underneath them. The two host processes that
 work for the guest are confined on their own account: the VM monitor is one
 unprivileged id with no capability in any set, a file system of a kernel, a
 device node and two sockets, and no network; the file server is the world's
-own unprivileged ids, confined to the world's files, with no network. A
-guest that takes over either does not thereby reach host files, another
-world, or `polod`.
+own unprivileged ids, in a file system that holds the world's files, a
+`/proc` of its own and the files of its own program and nothing else of the
+host, with no network. A guest that takes over either does not thereby
+reach host files, another world, or `polod`.
 
 **How.** KVM and Cloud Hypervisor, pinned by SHA-256, with its system-call
 filters on. The guest kernel and its modules, pinned and checked the same
 way. Launchers that build each host process's sandbox before it starts: new
-user, mount, PID, network, IPC, UTS and cgroup namespaces, `pivot_root` for
-the monitor, no nested namespaces, bounding sets cut down, `no_new_privs`.
-A link that is a tap device in a network namespace with no process in it.
-The A4 tests check these things on the host as well as from inside.
+user, mount, PID, network, IPC, UTS and cgroup namespaces, a file system
+made for that one process as its root (`pivot_root`), with the host's tree
+dropped from its mount namespace, no nested namespaces, bounding sets cut
+down, `no_new_privs`. A link that is a tap device in a network namespace
+with no process in it. The A4 tests check these things on the host as well
+as from inside: in microVM mode they look at each host process's whole
+mount namespace from the namespace's own root. Two more tests, which need
+no VM and run wherever `make check` does, start a program in the place of
+each of the two through the real launcher and let it try to get out
+(through the descriptor the file server keeps, by changing its root again,
+by creating namespaces, by mounting); it has no system-call filter, so it
+can try more than the real programs could.
 
 **Not claimed.**
 
@@ -123,10 +132,16 @@ The A4 tests check these things on the host as well as from inside.
 - `virtiofsd` is trusted to keep the guest inside the world's files. It
   handles the guest's requests all day. If it were taken over, what is left
   is an unprivileged host id with a few capabilities over the world's own
-  ids, a system-call filter, no network, and a mount namespace that still
-  holds the host's file tree, so anything an unprivileged user can read on
-  the host would be readable. It is the host's package and is not pinned;
-  the record says which binary ran.
+  ids, no network, and a file system that holds the world's files, a `/proc`
+  of its own and its program's files, read-only. That is what the tests
+  show. What stands between such a process and the host's kernel is then
+  the system-call filter `virtiofsd` installed for itself, which is its own
+  and not this project's, and the kernel's handling of an unprivileged id
+  in a user namespace, as for a world in namespace mode. Its `/proc` shows
+  what any unprivileged process can read about the host's kernel (version,
+  command line, memory and load figures), and no other process. It is the host's package
+  and is not pinned; the record says which binary ran and which files of the
+  host it was given.
 - Nothing is claimed about side channels between a VM and the host or
   between VMs: timing, caches, speculative execution.
 - There are no resource limits beyond the VM's fixed memory size. The file

@@ -91,3 +91,49 @@ func TestHostCapabilitySets(t *testing.T) {
 		t.Errorf("a world keeps %#x, want 0xa00405fb", got)
 	}
 }
+
+func TestFileServerMountTableIsChecked(t *testing.T) {
+	files := []string{"/usr/libexec/virtiofsd", "/lib64/ld-linux-x86-64.so.2", "/opt/my libs/libx.so.1"}
+	// The table of a file server's filesystem as the launcher makes it.
+	good := `83 59 0:41 / / ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=1024k,nr_inodes=1024,mode=755
+84 83 0:38 / /world rw,nosuid,nodev,relatime - overlay overlay rw,lowerdir=/x,upperdir=/y,workdir=/z
+85 83 0:42 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+86 83 259:1 /usr/libexec/virtiofsd /usr/libexec/virtiofsd ro,nosuid,nodev,relatime - ext4 /dev/root rw
+87 83 259:1 /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2 ro,nosuid,nodev,relatime - ext4 /dev/root rw
+88 83 259:1 /opt/my\040libs/libx.so.1 /opt/my\040libs/libx.so.1 ro,nosuid,nodev,relatime - ext4 /dev/root rw
+`
+	if err := checkMounts(good, files); err != nil {
+		t.Fatalf("the table the launcher makes is refused: %v", err)
+	}
+	// Something mounted inside the world's files came with them.
+	if err := checkMounts(good+"89 84 0:50 / /world/mnt/data rw - tmpfs tmpfs rw\n", files); err != nil {
+		t.Errorf("a mount inside the world's files is refused: %v", err)
+	}
+	for name, table := range map[string]string{
+		"the host's root still under the new one": "59 1 259:1 / / rw,relatime - ext4 /dev/root rw\n" + good,
+		"a directory of the host":                 good + "89 83 259:1 /etc /etc rw,relatime - ext4 /dev/root rw\n",
+		"a second /proc":                          good + "89 83 0:5 / /proc rw - proc proc rw\n",
+		"a path that only starts like the world":  good + "89 83 259:1 /worldly /worldly rw - ext4 /dev/root rw\n",
+		"a file of the program missing":           strings.Replace(good, "86 83 259:1 /usr/libexec/virtiofsd /usr/libexec/virtiofsd ro,nosuid,nodev,relatime - ext4 /dev/root rw\n", "", 1),
+		"no /proc":                                strings.Replace(good, "85 83 0:42 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n", "", 1),
+		"no world":                                strings.Replace(good, "84 83 0:38 / /world rw,nosuid,nodev,relatime - overlay overlay rw,lowerdir=/x,upperdir=/y,workdir=/z\n", "", 1),
+		"a line that is not one":                  good + "garbage\n",
+		"nothing":                                 "",
+	} {
+		if err := checkMounts(table, files); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for in, want := range map[string]string{
+		"/plain":          "/plain",
+		`/a\040b`:         "/a b",
+		`/tab\011x`:       "/tab\tx",
+		`/back\134slash`:  `/back\slash`,
+		`/ends-with-one\`: `/ends-with-one\`,
+		`/not-octal\9zz`:  `/not-octal\9zz`,
+	} {
+		if got := unescapeMount(in); got != want {
+			t.Errorf("unescapeMount(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

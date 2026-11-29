@@ -433,12 +433,78 @@ func fsSetup(cfg *HostConfig) error {
 	if err := syscall.Chdir("/"); err != nil {
 		return err
 	}
+	// Look before going on: the mount table must now be what was made
+	// above and nothing else, whatever this host and its kernel did.
+	if err := fsCheck(files); err != nil {
+		return err
+	}
 	// No more capabilities than a file server needs, ever.
 	if err := limitCaps(capMask(FSCaps)); err != nil {
 		return err
 	}
 	cfg.Args = append(cfg.Args, "--shared-dir="+FSWorld)
 	return nil
+}
+
+// fsCheck reads the file server's mount table, as it is once the host's
+// tree is gone, and returns an error unless it holds exactly one root, the
+// world's files, one /proc and one mount for each file of the program.
+func fsCheck(files []string) error {
+	data, err := os.ReadFile(fsProc + "/self/mountinfo")
+	if err != nil {
+		return fmt.Errorf("read the mount table: %w", err)
+	}
+	return checkMounts(string(data), files)
+}
+
+// checkMounts is fsCheck for a mount table in the form of
+// /proc/self/mountinfo.
+func checkMounts(table string, files []string) error {
+	want := map[string]bool{"/": true, FSWorld: true, fsProc: true}
+	for _, path := range files {
+		want[path] = true
+	}
+	seen := map[string]int{}
+	for _, line := range strings.Split(strings.TrimSpace(table), "\n") {
+		// id parent major:minor root mount-point options ...
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			return fmt.Errorf("mount table line %q", line)
+		}
+		point := unescapeMount(f[4])
+		// Whatever is mounted inside the world's files came with them.
+		if !want[point] && !strings.HasPrefix(point, FSWorld+"/") {
+			return fmt.Errorf("the file server's filesystem holds a mount at %s that was not made for it", point)
+		}
+		seen[point]++
+	}
+	for point := range want {
+		if seen[point] != 1 {
+			return fmt.Errorf("the file server's filesystem has %d mounts at %s, want one", seen[point], point)
+		}
+	}
+	return nil
+}
+
+// unescapeMount undoes the escaping of a path in a mount table: a space,
+// tab, newline or backslash is written there as a backslash and three octal
+// digits.
+func unescapeMount(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // VMMMain is "polod world-vmm": the launcher of a world's VM monitor. It
