@@ -323,10 +323,10 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 	}
 	parentFile := os.NewFile(uintptr(pair[0]), "control")
 	childFile := os.NewFile(uintptr(pair[1]), "control-child")
-	defer childFile.Close()
 	c, err := net.FileConn(parentFile)
 	parentFile.Close()
 	if err != nil {
+		childFile.Close()
 		return nil, err
 	}
 	conn := c.(*net.UnixConn)
@@ -372,7 +372,12 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 		cmd.Wait()
 		close(p.done)
 	}()
-	if err := <-started; err != nil {
+	err = <-started
+	// The launcher has its end of the control socket now. This copy must go:
+	// the socket closing, when the launcher becomes its program, is how
+	// polod learns that it did.
+	childFile.Close()
+	if err != nil {
 		return nil, fmt.Errorf("start %s: %w", arg, err)
 	}
 	fail := func(err error) (*hostProc, error) {
@@ -410,7 +415,9 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 }
 
 // setNoFile raises a process's limit on open files to what the system
-// allows any process.
+// allows any process. The file server keeps a descriptor for every file the
+// guest knows of, and cannot raise the limit itself. Where polod may not
+// raise it either, the file server runs with the limit polod has.
 func setNoFile(pid int) error {
 	limit := uint64(1 << 20)
 	if data, err := os.ReadFile("/proc/sys/fs/nr_open"); err == nil {
@@ -420,7 +427,7 @@ func setNoFile(pid int) error {
 		}
 	}
 	lim := syscall.Rlimit{Cur: limit, Max: limit}
-	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRLIMIT64, uintptr(pid), syscall.RLIMIT_NOFILE, uintptr(unsafe.Pointer(&lim)), 0, 0, 0); errno != 0 {
+	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRLIMIT64, uintptr(pid), syscall.RLIMIT_NOFILE, uintptr(unsafe.Pointer(&lim)), 0, 0, 0); errno != 0 && errno != syscall.EPERM {
 		return fmt.Errorf("raise the file server's limit on open files: %w", errno)
 	}
 	return nil
@@ -504,9 +511,11 @@ func (w *World) startVM(run *running, cgroupDir *os.File) (err error) {
 	v.fsPid = fsProc.pid
 	go func() {
 		<-fsProc.done
-		close(v.fsDone)
-		// A VM without its files is not a world. The monitor goes too.
+		// A VM without its files is not a world. The monitor goes too. This
+		// comes before fsDone is closed: whoever tears the world down waits
+		// for fsDone before it lets go of the cgroup's name.
 		killCgroup(run.cgroup)
+		close(v.fsDone)
 	}()
 
 	// The link to the gatekeeper: a network namespace that holds a tap

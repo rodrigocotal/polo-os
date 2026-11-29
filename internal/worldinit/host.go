@@ -58,9 +58,10 @@ type HostConfig struct {
 var fsMountPoints = []string{"/mnt", "/media", "/srv"}
 
 // FSCaps is what a world's file server can hold: what virtiofsd keeps to
-// act as any of the world's ids, and CAP_SYS_CHROOT, which it uses once to
-// confine itself to the world's files. They count only inside its own user
-// namespace, so only over the world's unprivileged ids.
+// act as any of the world's ids, and the two it uses once while it starts,
+// CAP_SYS_CHROOT to confine itself to the world's files and CAP_SETPCAP to
+// give up the rest. They count only inside its own user namespace, so only
+// over the world's unprivileged ids.
 var FSCaps = []uint{
 	0,  // CAP_CHOWN
 	1,  // CAP_DAC_OVERRIDE
@@ -68,6 +69,7 @@ var FSCaps = []uint{
 	4,  // CAP_FSETID
 	6,  // CAP_SETGID
 	7,  // CAP_SETUID
+	8,  // CAP_SETPCAP
 	18, // CAP_SYS_CHROOT
 	27, // CAP_MKNOD
 	31, // CAP_SETFCAP
