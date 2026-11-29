@@ -1,0 +1,40 @@
+name: s1
+
+# Scratch workflow for building microVM mode: this branch exists to try
+# things on a machine that has KVM. It is not part of the working branch.
+on:
+  push:
+    branches: ["claude/poloos-s1-wip"]
+
+permissions:
+  contents: read
+
+jobs:
+  microvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: host facts
+        run: |
+          uname -a; nproc; free -m | sed -n 2p
+          ls -l /dev/kvm /dev/net/tun || true
+          grep -c -E 'vmx|svm' /proc/cpuinfo || true
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          ulimit -n
+      - name: tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq virtiofsd
+          dpkg -L virtiofsd | grep -E 'virtiofsd$'
+          /usr/libexec/virtiofsd --version
+      - name: build and fetch
+        run: make build rootfs microvm
+      - name: probe
+        run: sudo -E env "PATH=$PATH" go test -count=1 -v -timeout 10m -run 'TestS1Probe_' ./test/acceptance/
