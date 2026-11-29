@@ -164,3 +164,34 @@ func AddAddr(ifname string, ip net.IP, prefixLen int) error {
 	}
 	return nil
 }
+
+// NewTap creates a tap device in the calling thread's network namespace and
+// returns the descriptor that carries its frames. Whoever holds the
+// descriptor is the other end of the link: in microVM mode that is the
+// hypervisor, on behalf of the VM's network device.
+//
+// The device carries the virtio-net header on every frame, which is what a
+// hypervisor expects of a tap it is handed.
+func NewTap(name string) (*os.File, error) {
+	if len(name) >= syscall.IFNAMSIZ {
+		return nil, errors.New("interface name too long")
+	}
+	const (
+		tunSetIff  = 0x400454ca
+		iffTap     = 0x0002
+		iffNoPI    = 0x1000
+		iffVnetHdr = 0x4000
+	)
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
+	}
+	var req ifreqFlags
+	copy(req.name[:], name)
+	req.flags = iffTap | iffNoPI | iffVnetHdr
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), tunSetIff, uintptr(unsafe.Pointer(&req))); errno != 0 {
+		syscall.Close(fd)
+		return nil, fmt.Errorf("create tap %s: %w", name, errno)
+	}
+	return os.NewFile(uintptr(fd), "tap:"+name), nil
+}

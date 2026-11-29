@@ -16,10 +16,11 @@ ARCHES := amd64 arm64
 HOSTARCH := $(shell $(GO) env GOARCH)
 BIN := bin
 ROOTFS_CACHE := .cache/rootfs
+MICROVM_CACHE ?= .cache/microvm
 
 export CGO_ENABLED := 0
 
-.PHONY: build test check demo rootfs vet fmt clean
+.PHONY: build test check demo rootfs microvm vet fmt clean
 
 build:
 	@for arch in $(ARCHES); do \
@@ -38,6 +39,10 @@ test:
 
 rootfs:
 	$(GO) run ./tools/fetchrootfs -arch $(HOSTARCH) -dir $(ROOTFS_CACHE)
+
+# The pinned hypervisor and guest kernel of microVM mode (POLO_ISOLATION=microvm).
+microvm:
+	$(GO) run ./tools/fetchrootfs -arch $(HOSTARCH) -microvm $(MICROVM_CACHE)
 
 # check must run as root: the acceptance tests create namespaces, overlay mounts and
 # network interfaces. Nothing is skipped when root is missing; the run fails instead.

@@ -24,6 +24,12 @@ import (
 )
 
 func main() {
+	if os.Getpid() == 1 && len(os.Args) > 0 && os.Args[0] == worldinit.VMInitName {
+		// This binary is also the init of a world's VM in microVM mode: the
+		// guest kernel runs it as /init from the initramfs polod builds.
+		worldinit.VMMain()
+		return
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "--version", "-version":
