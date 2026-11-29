@@ -574,34 +574,37 @@ func (s *Store) Delegate(fromWorld, grantID, toWorld, scope string, until time.T
 // ForgetWorld ends everything that belongs to a discarded world: its grants
 // are revoked and its pending approvals cancelled.
 func (s *Store) ForgetWorld(world string) error {
-	return s.endSince(world, 0, "its world was discarded")
+	_, err := s.endSince(world, 0, "its world was discarded")
+	return err
 }
 
 // EndSince revokes the grants of a world that were made after a position in
 // the record, and cancels its approvals that are pending or were filed after
 // it. A rollback uses it: what was asked and granted in the undone stretch
-// of time does not carry over.
-func (s *Store) EndSince(world string, seq int64, reason string) error {
+// of time does not carry over. It returns the ids of the grants it revoked.
+func (s *Store) EndSince(world string, seq int64, reason string) ([]string, error) {
 	return s.endSince(world, seq, reason)
 }
 
-func (s *Store) endSince(world string, seq int64, reason string) error {
+func (s *Store) endSince(world string, seq int64, reason string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ended := []string{}
 	for _, g := range s.data.Grants {
-		if g.World == world && g.RecordSeq > seq {
+		if g.World == world && g.RecordSeq > seq && !g.Revoked {
 			if err := s.revokeLocked(g, reason); err != nil {
-				return err
+				return nil, err
 			}
+			ended = append(ended, g.ID)
 		}
 	}
 	for _, a := range s.data.Approvals {
 		if a.World == world && a.Status == "pending" {
 			if _, err := s.record("approval.cancelled", world, map[string]any{"approval": a.ID, "reason": reason}); err != nil {
-				return err
+				return nil, err
 			}
 			a.Status, a.Decided, a.Note = "cancelled", s.stamp(), reason
 		}
 	}
-	return s.save()
+	return ended, s.save()
 }

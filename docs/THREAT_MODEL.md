@@ -152,19 +152,42 @@ hostile content without credentials, and only a schema-checked result returns.
   along with results and merges, but it does not change decisions by itself
   in this slice.
 
-### 4.6 Outbox, journal and rollback
+### 4.6 Connectors, outbox, journal and rollback
 
-**Claim.** A `final` action is held for its hold period before it leaves, and
-the owner can cancel it. It is delivered at most once by `polod`, and exactly
-once when `polod` is not killed in the middle of the delivery itself. Every
-outside effect is journalled with its class. A rollback restores the world's
-files, undoes what has an inverse, and tells the owner precisely what is left.
+**Claim.** A connector call is decided like any request: a connector gives an
+agent no reach that the policy does not give it, and what the agent supplies
+(parameters, body, purpose) cannot change where the request goes. A `final`
+action is held for its hold period before it leaves, and the owner can cancel
+it. `polod` sends it at most once, and tells the owner whenever it cannot know
+that it arrived exactly once. Every outside effect is journalled with its
+class. A rollback restores the world's files, cancels what is still held,
+undoes what has an inverse, and tells the owner precisely what is left.
 
-**Not claimed.** Sent mail and payments stay final. The outbox only buys a
-delay. If `polod` dies during the delivery request itself, the outcome is
-unknown; the item is marked uncertain and is not sent again without the
-owner. Inverse requests can fail; those effects are listed as needing the
-owner. Process memory is not checkpointed.
+**How.** Path parameters are single plain segments, checked before the
+request is built, and so are the values an inverse takes from a service's
+answer. The outbox writes `delivering` to disk before a request leaves and
+only ever picks up an item that is `held`; a delivery interrupted by a crash,
+or sent without an answer coming back, becomes `uncertain` and is not
+repeated. Nothing in a world can release or cancel: the agent API can only
+read the state of the world's own items.
+
+**Not claimed.**
+
+- Sent mail and payments stay final. The outbox only buys a delay.
+- If `polod` dies, or the connection is lost, between sending a delivery and
+  storing the answer, the outcome is unknown. The item is marked `uncertain`,
+  the owner is alerted, and it is not sent again without the owner.
+- An action is decided when it is requested. If the owner changes the policy
+  during the hold, an item that is already held is still delivered unless the
+  owner cancels it.
+- Inverse requests can fail; those effects are listed as needing the owner.
+  A service may not undo everything its inverse suggests (a deleted draft may
+  have been read by someone).
+- The class of an action is the owner's statement in the manifest. `polod`
+  cannot check that a `reversible` action really is.
+- Effects are journalled per world. Rolling back a world does not undo what
+  its forks did.
+- Process memory is not checkpointed.
 
 ### 4.7 The record
 

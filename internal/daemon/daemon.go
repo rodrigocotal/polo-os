@@ -19,6 +19,8 @@ import (
 
 	"polo/internal/gate"
 	"polo/internal/grants"
+	"polo/internal/journal"
+	"polo/internal/outbox"
 	"polo/internal/ownerapi"
 	"polo/internal/policy"
 	"polo/internal/record"
@@ -86,6 +88,12 @@ type Daemon struct {
 	vault  *vault.Vault
 	grants *grants.Store
 	forks  *forkStore
+
+	connectors *connectorStore
+	journal    *journal.Journal
+	outbox     *outbox.Outbox
+	// outboxDone is closed when the outbox has stopped delivering.
+	outboxDone chan struct{}
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.
@@ -109,6 +117,12 @@ func Run(ctx context.Context, cfg Config, stderr io.Writer) error {
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
+	// Held actions are delivered as their hold periods end.
+	d.outboxDone = make(chan struct{})
+	go func() {
+		defer close(d.outboxDone)
+		d.outbox.Run(ctx)
+	}()
 	d.log.Printf("ready: owner socket %s, state %s, isolation %s", cfg.Socket, cfg.StateDir, cfg.Isolation)
 
 	select {
@@ -197,6 +211,22 @@ func (d *Daemon) start() error {
 	if d.forks, err = loadForks(filepath.Join(d.cfg.StateDir, "forks.json")); err != nil {
 		return err
 	}
+	if d.connectors, err = loadConnectors(filepath.Join(d.cfg.StateDir, "connectors")); err != nil {
+		return fmt.Errorf("connectors: %w", err)
+	}
+	if d.journal, err = journal.Open(filepath.Join(d.cfg.StateDir, "journal.json"), d.recordEntry); err != nil {
+		return fmt.Errorf("journal: %w", err)
+	}
+	// Opening the outbox settles what a polod that stopped mid-delivery left
+	// behind; that is journalled, so the journal is opened first.
+	d.outbox, err = outbox.Open(filepath.Join(d.cfg.StateDir, "outbox.json"), outbox.Hooks{
+		Deliver: d.outboxDeliver,
+		Paused:  func(world string) bool { return d.gate.Egress(world).Paused },
+		Changed: d.outboxChanged,
+	})
+	if err != nil {
+		return fmt.Errorf("outbox: %w", err)
+	}
 	d.gate, err = gate.New(gate.Config{
 		KeyDir:    filepath.Join(d.cfg.StateDir, "keys"),
 		StatePath: filepath.Join(d.cfg.StateDir, "breakers.json"),
@@ -208,6 +238,8 @@ func (d *Daemon) start() error {
 		Vault:     d.vault,
 		Approvals: approver{d},
 		Label:     d.label,
+		Effect:    d.proxyEffect,
+		PrivateAt: d.privateAt,
 		Log:       d.log,
 	})
 	if err != nil {
@@ -259,6 +291,16 @@ func (d *Daemon) startWorlds() error {
 
 // stop is the orderly shutdown of the subsystems, before close.
 func (d *Daemon) stop() {
+	if d.outboxDone != nil {
+		// A delivery that is under way gets a moment to finish. If it does
+		// not, the next polod finds it marked "delivering" and does not
+		// send it again.
+		select {
+		case <-d.outboxDone:
+		case <-time.After(20 * time.Second):
+			d.log.Printf("outbox: a delivery is still under way; it will be reported as uncertain")
+		}
+	}
 	if d.worlds != nil {
 		d.worlds.Shutdown()
 	}
@@ -286,6 +328,7 @@ func (d *Daemon) routes() {
 	d.gateRoutes()
 	d.vaultRoutes()
 	d.grantRoutes()
+	d.connectorRoutes()
 }
 
 func (d *Daemon) ownerStatus(r *http.Request) (any, error) {

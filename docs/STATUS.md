@@ -24,7 +24,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M4 Vault and surrogates | done |
 | M5 Approvals and grants | done |
 | M6 Taint and quarantine | done |
-| M7 Connectors, outbox, journal | not started |
+| M7 Connectors, outbox, journal | done |
 | M8 Agent API and demo | not started |
 | M9 Close out | not started |
 | S1 MicroVM mode | not built: `/dev/kvm` is absent on the build machine |
@@ -306,6 +306,63 @@ is only visible to someone who kept a later head.
 - The agent asks for quarantine forks only. Ordinary forks are made by the
   owner (`polo world fork`).
 
+### M7 Connectors, outbox, journal
+
+**Built.**
+
+- `internal/connector`: connector manifests in JSON. Base address, the secret
+  it uses, whether it is private, and actions with a method, a path pattern
+  and a class: `reversible` (with the inverse request, which may refer to the
+  service's answer as `{result.field}`), `refundable`, or `final` (with a hold
+  period). Actions that only read have no class. A parameter is one plain
+  path segment, and so is anything an inverse takes from a service's answer.
+- Calling a connector: `POST /v1/connectors/NAME/ACTION` on the agent API.
+  `polod` builds the request with the world's surrogate and puts it through
+  the gatekeeper's decision pipeline, the same as a proxied request, so
+  policy, taint, approvals, grants, the surrogate check and the address check
+  all apply. The gatekeeper makes the outside call.
+- `internal/outbox`: allowed `final` actions wait for their hold period. The
+  owner can cancel or release them (`polo outbox list|cancel|release`); the
+  agent API can only read the state of the world's own items. The state
+  `delivering` is on disk before a request leaves, and only a `held` item is
+  ever picked up, so an action is sent at most once: not twice by racing
+  releases, not again after a restart, not again after `polod` was killed
+  during the hold or during the delivery. A delivery that failed before a
+  connection existed is retried; one that may have arrived without an answer
+  becomes `uncertain`, raises an alert and is never resent.
+- `internal/journal`: every outside effect with its class and status, also in
+  the record. Writes through the proxy outside any connector are journalled
+  as `final`. `polo journal list`.
+- `polo world rollback` now restores the files, cancels what the world still
+  has in the outbox, sends the inverse of each reversible effect made after
+  the checkpoint (newest first), revokes grants given after the checkpoint,
+  and prints the rest in groups: needs the owner, cannot be undone, cancelled
+  while held. The groups are in the rollback's record entry too.
+- The `private` label: a response from a private connector labels the world,
+  and so does a request to the same service through the proxy.
+- `polo connector add|list|show|rm`.
+- Acceptance tests A14: held then delivered once; cancel; four racing
+  releases; clean restart and kill during the hold; kill during the delivery;
+  a service that hangs up without answering; a service that is down and comes
+  back; rollback with one effect of every kind; a connector call that asks,
+  is approved once, held and delivered. A13 gained the `private` label test.
+  Each property was also checked by breaking the code on purpose (no hold,
+  cancel ignored, inverse skipped, double send, resend after restart) and
+  seeing the tests fail.
+
+**Cut, and why.**
+
+- "Exactly once" has one window that cannot be closed from `polod`'s side: a
+  crash or a lost connection between sending a delivery and storing the
+  answer. `polod` then does not know, says so (`uncertain`, with an alert),
+  and does not send again. Deliveries carry an `Idempotency-Key` so that the
+  owner could repeat one by hand against a service that honours it.
+- An action is decided when it is requested, not again when it is delivered.
+- The journal is per world: rolling back a world does not undo what its forks
+  did, also after a merge.
+- Deliveries run one at a time. The outbox and journal files are not pruned.
+- A connector's credential travels in one header (see M4).
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -324,8 +381,9 @@ is only visible to someone who kept a later head.
 | A10 Surrogates | PASS |
 | A11 Grants | PASS |
 | A12 Circuit breaker | PASS |
-| A13 Taint | PASS (the `private` label is exercised from M7 on) |
-| A14, A15 | no tests yet |
+| A13 Taint | PASS |
+| A14 Outbox and journal | PASS |
+| A15 Demo and docs | no tests yet (M8) |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |
 
 ## Delegation
@@ -347,4 +405,22 @@ including all code on a trust boundary.
   and of whether the A4 to A6 tests would catch a regression. Model asked
   for: the session's own model (`model` left unset), the strongest available.
   Why: reviews, and everything on a trust boundary, go to the strongest
-  model. The reviewer works on a copy and changes nothing in the repository.
+  model. The reviewer worked on a copy and changed nothing in the repository.
+  Outcome: it found no way out of a world (no host file read, no host
+  process seen, no network path, no reach to the owner socket), and reported
+  two medium and four low findings on how `polod` handles world-controlled
+  file trees, plus gaps in the tests. They are listed under "Review findings"
+  below with what was done about each.
+
+## Review findings
+
+From the M2 isolation review (see Delegation). State as of this commit:
+
+| # | Finding | State |
+|---|---|---|
+| 1 | Medium. A world that nests directories about 2000 deep makes `checkpoint` fail (path too long) and makes the tree hash take time quadratic in the depth. | open; next |
+| 2 | Medium. `merge` is not atomic: a failure part-way leaves the parent with some of the fork's files but without its labels and without a record entry. | open; next |
+| 3 | Low. A world can end itself by sending `TERM`, `INT`, `HUP` or `QUIT` to its init. | open; next |
+| 4 | Low. A crash between the two renames of a rollback leaves the world without its writable layer; nothing cleans up at the next start. | open; next |
+| 5 | Low. `polo world exec` has no default time limit, so an init that never reports an exit holds the call until the world is stopped. | open; next |
+| 6 | Info. The tree hash does not cover extended attributes or hard-link identity. | open; next |

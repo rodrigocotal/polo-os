@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"polo/internal/fakesvc"
 )
@@ -310,37 +311,56 @@ func (s *server) sendMessage(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		To, Subject, Body string
 		DraftID           string `json:"draft_id"`
+		// DelayMS makes the service slow to answer: it takes the message
+		// in at once and answers after the delay. Tests use it to stop a
+		// client between its request and the answer.
+		DelayMS int `json:"delay_ms"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
-	key := r.Header.Get("Idempotency-Key")
+	if in.DelayMS < 0 || in.DelayMS > 30000 {
+		apiError(w, http.StatusBadRequest, "delay_ms must be between 0 and 30000")
+		return
+	}
+	m, status, note, replay := s.takeMessage(r.Header.Get("Idempotency-Key"), in.To, in.Subject, in.Body, in.DraftID)
+	if note != "" {
+		fakesvc.SetNote(r, note)
+	}
+	if status >= 400 {
+		apiError(w, status, note)
+		return
+	}
+	if replay {
+		w.Header().Set("Idempotent-Replay", "true")
+	} else if in.DelayMS > 0 {
+		time.Sleep(time.Duration(in.DelayMS) * time.Millisecond)
+	}
+	fakesvc.WriteJSON(w, status, m)
+}
+
+// takeMessage stores a message to be sent and returns the answer for it.
+func (s *server) takeMessage(key, to, subject, body, draftID string) (m sentMsg, status int, note string, replay bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if key != "" {
 		if prev, ok := s.idem[key]; ok {
-			fakesvc.SetNote(r, "replay")
-			w.Header().Set("Idempotent-Replay", "true")
-			fakesvc.WriteJSON(w, http.StatusOK, prev)
-			return
+			return prev, http.StatusOK, "replay", true
 		}
 	}
-	var m sentMsg
-	if in.DraftID != "" {
-		i := s.findDraft(in.DraftID)
+	if draftID != "" {
+		i := s.findDraft(draftID)
 		if i < 0 {
-			apiError(w, http.StatusNotFound, "unknown draft")
-			return
+			return sentMsg{}, http.StatusNotFound, "unknown draft", false
 		}
 		d := s.drafts[i]
 		m = sentMsg{To: d.To, Subject: d.Subject, Body: d.Body}
 		s.drafts = append(s.drafts[:i], s.drafts[i+1:]...)
 	} else {
-		if in.To == "" || in.Subject == "" {
-			apiError(w, http.StatusBadRequest, "to and subject are required")
-			return
+		if to == "" || subject == "" {
+			return sentMsg{}, http.StatusBadRequest, "to and subject are required", false
 		}
-		m = sentMsg{To: in.To, Subject: in.Subject, Body: in.Body}
+		m = sentMsg{To: to, Subject: subject, Body: body}
 	}
 	s.nSent++
 	m.ID = fmt.Sprintf("m-%d", s.nSent)
@@ -349,8 +369,7 @@ func (s *server) sendMessage(w http.ResponseWriter, r *http.Request) {
 	if key != "" {
 		s.idem[key] = m
 	}
-	fakesvc.SetNote(r, "sent")
-	fakesvc.WriteJSON(w, http.StatusCreated, m)
+	return m, http.StatusCreated, "sent", false
 }
 
 func (s *server) createPayment(w http.ResponseWriter, r *http.Request) {

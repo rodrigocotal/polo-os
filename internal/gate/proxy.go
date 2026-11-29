@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
@@ -34,6 +35,9 @@ func newTransport(dialer *safeDialer) *http.Transport {
 		ResponseHeaderTimeout:  2 * time.Minute,
 		MaxResponseHeaderBytes: 1 << 20,
 		// One request, one connection, one resolution, one address check.
+		// It also means that the HTTP library never sends a request a
+		// second time by itself: it only does that on a connection it has
+		// used before. The outbox relies on this.
 		DisableKeepAlives: true,
 		// The world's request and the destination's response pass through
 		// as they are.
@@ -248,6 +252,11 @@ func (g *Gate) serveRequest(w http.ResponseWriter, r *http.Request, world, schem
 		return
 	}
 	defer resp.Body.Close()
+	if g.cfg.Effect != nil && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		// A write outside any connector. Nothing is known about undoing
+		// it, so it is journalled as final.
+		g.cfg.Effect(req, v, resp.StatusCode)
+	}
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	flushCopy(w, resp.Body)
@@ -344,11 +353,27 @@ func (g *Gate) Do(ctx context.Context, req *Request, v Verdict) (*http.Response,
 		out.Header.Set("Accept-Encoding", "identity")
 	}
 
+	// From the moment there is a connection, the request may have reached
+	// the destination, whatever happens next. Before that, nothing has.
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { req.wrote = true }}
+	out = out.WithContext(httptrace.WithClientTrace(out.Context(), trace))
+
 	resp, err := g.transport.RoundTrip(out)
 	if err != nil {
 		return nil, err
 	}
 	guardResponse(resp, guards)
+	if req.Detached {
+		// Not handed to a world now: no label, and no effect on the
+		// world's row of denials.
+		if _, rerr := g.cfg.Record.Append("gate.response", req.World, map[string]any{
+			"detached": true, "status": int64(resp.StatusCode), "host": req.Host, "connector": req.Connector, "action": req.Action,
+		}); rerr != nil {
+			resp.Body.Close()
+			return nil, rerr
+		}
+		return resp, nil
+	}
 	// The request went out: that ends a row of denials.
 	g.noteForwarded(req.World)
 	// The world is about to receive what this destination sent. Label it
@@ -407,7 +432,11 @@ func (g *Gate) labelFor(req *Request) {
 	if !g.cfg.Policy().Trusts(req.Host, req.Port) {
 		g.cfg.Label(req.World, LabelUntrusted, "a response from "+req.Host+", which the policy does not mark trusted")
 	}
-	if req.Private {
-		g.cfg.Label(req.World, LabelPrivate, "a response from the private connector "+req.Connector)
+	private, connector := req.Private, req.Connector
+	if !private && g.cfg.PrivateAt != nil {
+		connector, private = g.cfg.PrivateAt(req.Host, req.Port)
+	}
+	if private {
+		g.cfg.Label(req.World, LabelPrivate, "a response from "+req.Host+", the service of the private connector "+connector)
 	}
 }

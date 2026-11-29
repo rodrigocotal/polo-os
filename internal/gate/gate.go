@@ -74,7 +74,16 @@ type Config struct {
 	// Label puts a taint label on a world. The gatekeeper calls it when a
 	// response is about to be handed to the world, before the first byte.
 	Label func(world, label, cause string)
-	Log   *log.Logger
+	// Effect is told about a request through the proxy that may have
+	// changed something outside (anything but GET and HEAD), so that it
+	// can be journalled.
+	Effect func(req *Request, v Verdict, status int)
+	// PrivateAt names the private connector whose service is at a
+	// destination, if there is one. A response from there is private
+	// whichever way the request went: through the connector or through
+	// the proxy.
+	PrivateAt func(host string, port int) (connector string, ok bool)
+	Log       *log.Logger
 }
 
 // Taint labels and world kinds the gatekeeper knows.
@@ -230,6 +239,12 @@ type Request struct {
 	// Private is set for a call to a connector the owner marked private:
 	// its response labels the world that receives it.
 	Private bool
+	// Detached is set when the response will not be handed to the world
+	// now: an outbox delivery, or an inverse request during a rollback.
+	Detached bool
+	// wrote is set once there is a connection to the destination: from
+	// then on the request may have arrived there.
+	wrote bool
 
 	// invalid is set when what the world sent is not an acceptable request.
 	invalid string
@@ -643,3 +658,45 @@ func checkMethod(m string) error {
 	}
 	return nil
 }
+
+// Wrote reports whether the request may have reached the destination. It is
+// false only when no connection to the destination was made, and then
+// nothing happened outside.
+func (r *Request) Wrote() bool { return r.wrote }
+
+// Send carries out a request that was decided earlier and is due now (an
+// outbox delivery), or that the owner ordered (the inverse of an effect
+// during a rollback). Policy and approvals are not consulted again; the
+// checks that protect the host and the credentials are: a surrogate must
+// still be in its place, and the destination must still resolve to an
+// address the gatekeeper may connect to. The response is not handed to a
+// world here, so it labels nothing.
+//
+// The request is sent at most once: on a fresh connection, which the HTTP
+// library never retries. If Send fails, req.Wrote says whether the request
+// may have arrived all the same.
+func (g *Gate) Send(ctx context.Context, req *Request) (*http.Response, error) {
+	req.Detached = true
+	if misuse := g.checkSurrogates(req); misuse != nil {
+		return nil, errors.New(misuse.Detail)
+	}
+	if v := g.checkDestination(req, Verdict{Decision: policy.Allow}); v.Decision != policy.Allow {
+		return nil, errors.New(v.Detail)
+	}
+	return g.Do(ctx, req, Verdict{})
+}
+
+// LabelResponse labels a world for a response it is about to be shown some
+// time after the request was made (the outcome of a delivered outbox item).
+func (g *Gate) LabelResponse(world, host string, port int, private bool, connector string) {
+	g.labelFor(&Request{World: world, Host: host, Port: port, Private: private, Connector: connector})
+}
+
+// WriteUpstreamError answers a request that was allowed but could not be
+// completed.
+func (g *Gate) WriteUpstreamError(w http.ResponseWriter, req *Request, v Verdict, err error) {
+	g.writeUpstreamError(w, req, v, err)
+}
+
+// CleanPurpose makes a purpose stated by an agent fit to store and show.
+func CleanPurpose(s string) string { return cleanPurpose(s) }

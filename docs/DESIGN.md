@@ -441,9 +441,30 @@ field has a type and a bound and objects have no unnamed properties.
 
 ## 9. Connectors, outbox, journal
 
-A connector is a JSON manifest: base address, the secret it uses, whether it
-is private, and its actions. Each action has a method, a path pattern and a
-class:
+### 9.1 Connectors
+
+A connector is a JSON manifest the owner installs with `polo connector add`:
+base address, the secret it uses, whether it is private, and its actions.
+
+```json
+{
+  "name": "fakemail",
+  "base": "https://mail.example.test",
+  "secret": "mail-token",
+  "private": true,
+  "actions": {
+    "list_inbox":   {"method": "GET",  "path": "/v1/inbox"},
+    "read_message": {"method": "GET",  "path": "/v1/inbox/{id}"},
+    "create_draft": {"method": "POST", "path": "/v1/drafts", "class": "reversible",
+                     "inverse": {"method": "DELETE", "path": "/v1/drafts/{result.id}"}},
+    "pay":          {"method": "POST", "path": "/v1/payments", "class": "refundable"},
+    "send":         {"method": "POST", "path": "/v1/messages", "class": "final", "hold": "30s"}
+  }
+}
+```
+
+Each action has a method, a path pattern and, unless it only reads (`GET`,
+`HEAD`), a class:
 
 | Class | Meaning | On rollback |
 |---|---|---|
@@ -451,17 +472,105 @@ class:
 | `refundable` | can be undone only by a person | listed as "needs the owner" |
 | `final` | cannot be undone; held first | "cancelled while held" or "cannot be undone" |
 
-Agents call connectors through the agent API, and the gatekeeper makes the
-outside call. `final` actions wait in the **outbox** for their hold period,
-where the owner can cancel or release them. They are delivered exactly once,
-including when `polod` restarts during the hold. Every effect is written to
-the **journal** with its class and status.
+Rules the parser enforces (`internal/connector`): unknown fields are errors; a
+connector with a secret must use HTTPS and must point at the destination the
+secret is bound to; a `{name}` parameter is a whole path segment; a parameter
+value is one plain segment (`[A-Za-z0-9._~@-]`, no slash, no escape, not `.`
+or `..`). The inverse of a reversible action may refer to fields of the
+service's JSON response as `{result.name}`; those values pass the same check,
+because what a service answers is untrusted too.
 
-`polo world rollback` restores the files, runs the inverse of reversible
-effects made after the checkpoint, and prints the rest in groups: needs the
-owner, cannot be undone, cancelled while held.
+An agent calls an action with `POST /v1/connectors/NAME/ACTION` on the agent
+API, with `{"params": {...}, "body": {...}, "purpose": "..."}`. `polod` builds
+the request (the world's surrogate goes where the credential belongs) and
+hands it to the gatekeeper's decision pipeline, the same one a proxied request
+goes through: policy, taint, approvals and grants, surrogate check, address
+check. A connector gives an agent no reach that policy does not give it. A
+refusal has the same body as a refusal from the proxy.
+
+A response from a private connector labels the world `private` before the
+world sees it. The label follows the service, not the route: a request to the
+same host and port through the proxy labels the world too.
+
+### 9.2 The outbox
+
+An allowed `final` action is not sent. It is stored in the **outbox**
+(`internal/outbox`, state in `outbox.json`) with its release time, and the
+agent gets `202` with `"status": "held"`. The owner can `polo outbox cancel`
+or `polo outbox release` it. The agent API can read the state of the world's
+own items and nothing else.
+
+An item moves through these states:
+
+```
+held ──cancel──────────────────────────▶ cancelled
+ │
+ └─ time is up, or the owner releases ─▶ delivering ──answer──▶ delivered
+       ▲                                     │
+       └──── no connection was made ─────────┤
+              (nothing left; try again)      └─ no answer ───▶ uncertain
+```
+
+Delivered exactly once means, precisely:
+
+- Only an item that is `held` is ever picked up, under one lock, so the timer
+  and the owner (or several owners) cannot both send it.
+- `delivering` is written to disk and synced before the request leaves. A
+  `polod` that restarts during the hold finds the item `held` and carries on;
+  a `polod` that died mid-delivery finds it `delivering` and does **not**
+  send it again. It becomes `uncertain`, and the owner gets an alert.
+- The request leaves on a fresh connection, which the HTTP library never
+  retries on its own. If the attempt fails before a connection exists,
+  nothing happened outside: the item is held again and retried (five
+  attempts, then `failed`, with an alert). If it fails after, the request may
+  have arrived: `uncertain`, never resent.
+- Every delivery carries an `Idempotency-Key`, so that the owner could safely
+  repeat an `uncertain` delivery by hand against a service that honours it.
+
+So an action is sent at most once, and the owner is told whenever `polod`
+cannot know that it arrived exactly once. That one window, a crash or a lost
+connection between request and answer, cannot be closed from this side.
+
+Nothing leaves the outbox that the journal does not know: an item is tied to
+its journal entry before it can be delivered. Held items of a world whose
+egress is paused wait, also against `release`. Policy and approvals are
+decided when the action is requested, not again at delivery; the surrogate
+and address checks run again at delivery. Rolling back or discarding the
+world cancels what it still has in the outbox.
+
+### 9.3 The journal
+
+Every request that may have changed something outside is an **effect** in the
+journal (`internal/journal`, state in `journal.json`, every change also in the
+record): connector actions with the class from the manifest, and any other
+write that went through the proxy as `final`, since nothing is known about
+undoing it. Statuses: `held`, `cancelled`, `delivered`, `done`, `failed` (the
+service refused; nothing happened), `reversed`, `reverse_failed`, `uncertain`.
+
+### 9.4 Rollback
+
+`polo world rollback` restores the files. Then, for the effects the world
+made after the checkpoint, newest first: what is still held is cancelled, and
+the inverse of each reversible effect is sent (with the world's credentials,
+through the gatekeeper's surrogate and address checks). The result is printed
+in groups:
+
+| Group | What is in it |
+|---|---|
+| undone | reversible effects whose inverse the service accepted |
+| needs the owner | refundable effects; reversible ones whose inverse failed or could not be built |
+| cannot be undone | delivered final actions, writes through the proxy, uncertain deliveries |
+| cancelled while held | final actions that were still in the outbox |
+
+Grants given after the checkpoint are revoked and pending approvals
+cancelled: what was asked and granted in the undone stretch does not carry
+over.
 
 Sent mail and payments stay final. The outbox only buys a delay.
+
+Limits of this slice: the journal is per world, so effects made by a fork are
+not undone by rolling back its parent, also after a merge; deliveries run one
+at a time; the outbox and journal files grow without pruning.
 
 ## 10. The agent API
 

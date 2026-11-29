@@ -178,11 +178,40 @@ func (d *Daemon) ownerWorldRollback(r *http.Request) (any, error) {
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	res, err := d.worlds.Rollback(r.PathValue("name"), in.Checkpoint, nil)
+	name := r.PathValue("name")
+	// The outside half of the rollback runs while the world is stopped and
+	// its files are back: what is held is cancelled, what has an inverse is
+	// undone, and the grants given since the checkpoint end.
+	var effects effectGroups
+	var ended []string
+	res, err := d.worlds.Rollback(name, in.Checkpoint, func(cp world.Checkpoint) (map[string]any, error) {
+		effects = d.undoEffects(name, cp.RecordSeq)
+		var err error
+		if ended, err = d.grants.EndSince(name, cp.RecordSeq, "the world was rolled back to "+cp.ID); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"effects_undone":        effectIDs(effects.Undone),
+			"effects_needing_owner": effectIDs(effects.NeedsOwner),
+			"effects_final":         effectIDs(effects.CannotBeUndone),
+			"effects_cancelled":     effectIDs(effects.CancelledWhileHeld),
+			"grants_ended":          ended,
+		}, nil
+	})
 	if err != nil {
 		return nil, worldErr(err)
 	}
-	return res, nil
+	return rollbackView{RollbackResult: res, Effects: effects, GrantsEnded: ended}, nil
+}
+
+// rollbackView is what a rollback tells the owner: what happened to the
+// files, and what happened to the effects outside.
+type rollbackView struct {
+	world.RollbackResult
+	Effects effectGroups `json:"effects"`
+	// GrantsEnded are the grants given after the checkpoint. They are
+	// revoked: what was granted in the undone stretch does not carry over.
+	GrantsEnded []string `json:"grants_ended"`
 }
 
 func (d *Daemon) ownerWorldFork(r *http.Request) (any, error) {

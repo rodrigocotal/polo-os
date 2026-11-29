@@ -357,6 +357,7 @@ func printRollback(c *cli, raw json.RawMessage) {
 		fmt.Fprintf(c.stdout, "  processes: stopped (process memory is not checkpointed); world restarted: %v\n", out.Restarted)
 	}
 	fmt.Fprintf(c.stdout, "  labels: %s -> %s\n", labelText(out.LabelsBefore), labelText(out.LabelsAfter))
+	printEffectGroups(c, raw)
 }
 
 func worldFork(c *cli, args []string) error {

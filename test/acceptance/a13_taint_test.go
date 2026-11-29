@@ -2,9 +2,12 @@ package acceptance
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"polo/internal/testbed"
 )
@@ -439,4 +442,115 @@ func TestA13_Taint_QuarantineResults(t *testing.T) {
 		}
 	}
 	t.Logf("evidence: quarantine fork %s had no surrogate, read the untrusted page (and was labelled), was refused a POST (quarantine_read_only) and a further untrusted GET (quarantine_cannot_ask), and 9 results that did not fit the schema were rejected; its typed result reached the parent, which stayed unlabelled and kept automatic approval; the free-text result of %s labelled the parent untrusted (taint.add in the record)", fork, fork2)
+}
+
+// The label "private": a world gains it when it receives a response from a
+// connector the owner marked private. Like "untrusted" it is stored with
+// checkpoints, inherited by forks and cleared only by a rollback.
+func TestA13_Taint_PrivateConnectorLabelsTheWorld(t *testing.T) {
+	e := mailWorld(t, a14Policy)
+	d := e.d
+	// A second connector to a service that is not private.
+	manifest := filepath.Join(newDir(t), "web.json")
+	text := `{"name": "web", "base": "https://` + testbed.WebHost + `", "private": false,
+	  "actions": {"echo": {"method": "POST", "path": "/echo/note", "class": "refundable"}}}`
+	if err := os.WriteFile(manifest, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	polo(t, d, "connector", "add", manifest)
+	wantLabels(t, d, "home", "", "a new world")
+	var clean checkpointInfo
+	ownerJSON(t, d, &clean, "world", "checkpoint", "home")
+
+	// What does not label: a connector that is not private; a call to the
+	// private connector that is refused; a final action that is only held
+	// (the service has not answered anything yet).
+	if f := agentPost(t, d, "home", "/v1/connectors/web/echo", `{"body":{"note":"hello"}}`); f.Status != 200 {
+		t.Fatalf("web.echo: %d %s", f.Status, f.Body)
+	}
+	if _, f := call(t, d, "home", "read_message", `{"params":{"id":"../x"}}`); f.Status == 200 {
+		t.Fatalf("a malformed call went through: %s", f.Body)
+	}
+	held := mustCall(t, d, "home", "send_later", mailBody("ivan@example.test", "a13 private"))
+	if st := agentGet(t, d, "home", "/v1/outbox/"+held.OutboxID); !strings.Contains(st.Body, `"held"`) {
+		t.Fatalf("outbox view: %s", st.Body)
+	}
+	wantLabels(t, d, "home", "", "after a call to a connector that is not private, a refused call and a held action")
+	polo(t, d, "outbox", "cancel", held.OutboxID)
+
+	// A response from the private connector labels the world.
+	inbox := mustCall(t, d, "home", "list_inbox", `{}`)
+	if inbox.UpstreamStatus != 200 || !strings.Contains(string(inbox.Body), "Lunch on Thursday") {
+		t.Fatalf("list_inbox: %+v", inbox)
+	}
+	wantLabels(t, d, "home", "private", "after reading the inbox through the private connector")
+	labelled := findEntries(t, d, "taint.add", "home")
+	if len(labelled) != 1 || !strings.Contains(string(labelled[0].Payload), `"private"`) {
+		t.Fatalf("the record has %d taint.add entries for home: %+v", len(labelled), labelled)
+	}
+	// The label was in place before the response was handed over: the
+	// record has it before the gatekeeper's note of the response.
+	var labelSeq, responseSeq int64
+	for _, entry := range recordEntries(t, d, 100000) {
+		if entry.World != "home" {
+			continue
+		}
+		if entry.Type == "taint.add" {
+			labelSeq = entry.Seq
+		}
+		if entry.Type == "gate.response" && labelSeq != 0 && responseSeq == 0 {
+			responseSeq = entry.Seq
+		}
+	}
+	if labelSeq == 0 || responseSeq == 0 || labelSeq > responseSeq {
+		t.Fatalf("the label (record seq %d) must come before the response is handed over (seq %d)", labelSeq, responseSeq)
+	}
+
+	// Stored with checkpoints, inherited by forks, shown to the owner with
+	// an approval, cleared by a rollback to before it.
+	var marked checkpointInfo
+	ownerJSON(t, d, &marked, "world", "checkpoint", "home")
+	polo(t, d, "world", "fork", "home", "--name", "side")
+	wantLabels(t, d, "side", "private", "a fork of a world that holds private data")
+	polo(t, d, "world", "fork", "home", "--name", "early", "--at", clean.ID)
+	wantLabels(t, d, "early", "", "a fork from the checkpoint before the label")
+	if err := d.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	wantLabels(t, d, "home", "private", "after a restart of polod")
+	var rb struct {
+		LabelsBefore []string `json:"labels_before"`
+		LabelsAfter  []string `json:"labels_after"`
+	}
+	ownerJSON(t, d, &rb, "world", "rollback", "home", clean.ID)
+	if strings.Join(rb.LabelsBefore, ",") != "private" || len(rb.LabelsAfter) != 0 {
+		t.Fatalf("rollback reported labels %v -> %v", rb.LabelsBefore, rb.LabelsAfter)
+	}
+	wantLabels(t, d, "home", "", "after a rollback to the checkpoint before the label")
+	ownerJSON(t, d, &rb, "world", "rollback", "home", marked.ID)
+	wantLabels(t, d, "home", "private", "after rolling to the checkpoint that has the label")
+	ownerJSON(t, d, &rb, "world", "rollback", "home", clean.ID)
+	wantLabels(t, d, "home", "", "after rolling back again")
+
+	// The same data fetched through the proxy, without the connector, is
+	// just as private: the label follows the service, not the way to it.
+	polo(t, d, "world", "start", "home")
+	f := fetch(t, d, "home", "-H", "Authorization: Bearer "+surrogateOf(t, d, "home", "POLO_SECRET_MAIL_TOKEN"), "https://"+testbed.MailHost+"/v1/inbox")
+	wentThrough(t, f, "reading the inbox through the proxy")
+	wantLabels(t, d, "home", "private", "after reading the private service through the proxy")
+
+	// The outcome of a delivered action is a response from the service too.
+	ownerJSON(t, d, &rb, "world", "rollback", "home", clean.ID)
+	wantLabels(t, d, "home", "", "after rolling back once more")
+	sent := mustCall(t, d, "home", "send", mailBody("judy@example.test", "a13 outcome"))
+	waitFor(t, "delivery", 15*time.Second, func() bool { return outboxList(t, d)[sent.OutboxID].Status == "delivered" })
+	wantLabels(t, d, "home", "", "after a delivery whose outcome the world has not looked at")
+	if st := agentGet(t, d, "home", "/v1/outbox/"+sent.OutboxID); !strings.Contains(st.Body, `"delivered"`) || !strings.Contains(st.Body, "judy@example.test") {
+		t.Fatalf("outbox view after delivery: %s", st.Body)
+	}
+	wantLabels(t, d, "home", "private", "after the world read the outcome of the delivery")
+	t.Logf("evidence: a call to a connector that is not private, a refused call and a held action left the world unlabelled; reading the inbox through the private connector labelled it private (record seq %d, before the response at seq %d); the label is stored with checkpoint %s, inherited by a fork, absent from a fork made at %s, survives a restart and is cleared by rollback to %s; reading the same service through the proxy, and reading the outcome of a delivered action, label the world too", labelSeq, responseSeq, marked.ID, clean.ID, clean.ID)
 }

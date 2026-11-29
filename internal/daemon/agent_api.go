@@ -53,6 +53,8 @@ func (d *Daemon) agentAPI(worldName string) http.Handler {
 	mux.HandleFunc("GET /v1/forks/{name}", func(w http.ResponseWriter, r *http.Request) { d.agentForkGet(w, r, worldName) })
 	mux.HandleFunc("DELETE /v1/forks/{name}", func(w http.ResponseWriter, r *http.Request) { d.agentForkDelete(w, r, worldName) })
 	mux.HandleFunc("POST /v1/result", func(w http.ResponseWriter, r *http.Request) { d.agentResult(w, r, worldName) })
+	mux.HandleFunc("POST /v1/connectors/{name}/{action}", func(w http.ResponseWriter, r *http.Request) { d.agentConnectorCall(w, r, worldName) })
+	mux.HandleFunc("GET /v1/outbox/{id}", func(w http.ResponseWriter, r *http.Request) { d.agentOutboxGet(w, r, worldName) })
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		agentError(w, http.StatusNotFound, "no such endpoint in the agent API",
 			"GET http://"+world.GateHost+"/v1/rules describes what this world may do.")
@@ -83,6 +85,9 @@ func (d *Daemon) agentRules(w http.ResponseWriter, r *http.Request, worldName st
 			"note":    "The first rule that matches a request decides it. A request that no rule matches is denied.",
 		},
 		"proxy": "http://" + world.GateHost + ":3128",
+		// Services the owner has described as connectors. A call is decided
+		// by the policy above, like any request to the same address.
+		"connectors": d.agentConnectors(),
 	})
 }
 

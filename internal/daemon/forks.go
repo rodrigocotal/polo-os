@@ -339,6 +339,8 @@ func (d *Daemon) discardWorld(name string) error {
 	}
 	d.gate.Forget(name)
 	d.forks.forget(name)
+	// What the world still had waiting to be sent is not sent.
+	d.outbox.CancelWorld(name, "its world was discarded")
 	if err := d.vault.UnbindWorld(name); err != nil {
 		return err
 	}
