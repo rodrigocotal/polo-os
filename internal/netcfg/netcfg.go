@@ -13,35 +13,35 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"runtime"
 	"syscall"
 	"unsafe"
+
+	"polo/internal/sysx"
 )
 
 // InNamespace runs fn on a fresh OS thread that has joined the network
 // namespace at nsPath (for example /proc/<pid>/ns/net). Sockets created by
 // fn belong to that namespace and keep working after fn returns.
 //
-// The thread is never returned to the Go scheduler: it ends with the
-// goroutine, so no other goroutine can find itself in the wrong namespace.
+// The thread is never returned to the Go scheduler: it ends with fn, so no
+// other goroutine can find itself in the wrong namespace. It is never the
+// main thread of the process, which could not be ended and would stay in
+// that namespace; see sysx.OnOwnThread.
 func InNamespace(nsPath string, fn func() error) error {
-	errc := make(chan error, 1)
-	go func() {
-		// Deliberately not unlocked; see above.
-		runtime.LockOSThread()
-		f, err := os.Open(nsPath)
-		if err != nil {
-			errc <- err
+	var err error
+	sysx.OnOwnThread(func() {
+		var f *os.File
+		if f, err = os.Open(nsPath); err != nil {
 			return
 		}
 		defer f.Close()
 		if _, _, errno := syscall.RawSyscall(sysSetns, f.Fd(), syscall.CLONE_NEWNET, 0); errno != 0 {
-			errc <- fmt.Errorf("setns %s: %w", nsPath, errno)
+			err = fmt.Errorf("setns %s: %w", nsPath, errno)
 			return
 		}
-		errc <- fn()
-	}()
-	return <-errc
+		err = fn()
+	})
+	return err
 }
 
 // ifreq is struct ifreq for the flag ioctls: a name and a short.
@@ -161,6 +161,79 @@ func AddAddr(ifname string, ip net.IP, prefixLen int) error {
 			return nil
 		}
 		return fmt.Errorf("add %v/%d to %s: %w", ip4, prefixLen, ifname, errno)
+	}
+	return nil
+}
+
+// NewTap creates a tap device in the calling thread's network namespace and
+// returns the descriptor that carries its frames. Whoever holds the
+// descriptor is the other end of the link: in microVM mode that is the
+// hypervisor, on behalf of the VM's network device.
+//
+// The device carries the virtio-net header on every frame, which is what a
+// hypervisor expects of a tap it is handed.
+func NewTap(name string) (*os.File, error) {
+	if len(name) >= syscall.IFNAMSIZ {
+		return nil, errors.New("interface name too long")
+	}
+	const (
+		tunSetIff  = 0x400454ca
+		iffTap     = 0x0002
+		iffNoPI    = 0x1000
+		iffVnetHdr = 0x4000
+	)
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
+	}
+	var req ifreqFlags
+	copy(req.name[:], name)
+	req.flags = iffTap | iffNoPI | iffVnetHdr
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), tunSetIff, uintptr(unsafe.Pointer(&req))); errno != 0 {
+		syscall.Close(fd)
+		return nil, fmt.Errorf("create tap %s: %w", name, errno)
+	}
+	return os.NewFile(uintptr(fd), "tap:"+name), nil
+}
+
+// NewNamespace makes a new network namespace, runs fn inside it on a fresh
+// OS thread, and returns a descriptor that keeps the namespace. Sockets and
+// devices created by fn belong to the namespace and keep working after fn
+// returns. Nothing else is ever in it: no process, and after fn no thread.
+//
+// As in InNamespace the thread is never returned to the Go scheduler.
+func NewNamespace(fn func() error) (*os.File, error) {
+	var ns *os.File
+	var err error
+	// A thread of its own that ends with the work, and never the main
+	// thread: no thread of this process stays in the new namespace.
+	sysx.OnOwnThread(func() {
+		if err = syscall.Unshare(syscall.CLONE_NEWNET); err != nil {
+			err = fmt.Errorf("new network namespace: %w", err)
+			return
+		}
+		if ns, err = os.Open("/proc/thread-self/ns/net"); err != nil {
+			return
+		}
+		if err = fn(); err != nil {
+			ns.Close()
+			ns = nil
+		}
+	})
+	return ns, err
+}
+
+// DisableIPv6 turns IPv6 off for every interface, present and future, of the
+// calling thread's network namespace.
+func DisableIPv6() error {
+	for _, name := range []string{"all", "default"} {
+		if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+name+"/disable_ipv6", []byte("1"), 0); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// A kernel without IPv6.
+				return nil
+			}
+			return fmt.Errorf("disable IPv6 (%s): %w", name, err)
+		}
 	}
 	return nil
 }

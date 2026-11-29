@@ -9,10 +9,16 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 - Go 1.27.4 (the current stable release), `CGO_ENABLED=0`, standard library
   only. The VM came with Go 1.24.7; `go.mod` names the 1.27.4 toolchain and
   the `go` command fetched it from the Go module mirror.
-- `/dev/kvm` is absent, so the microVM stretch goal (S1, A16) cannot run here.
+- `/dev/kvm` is absent, so microVM mode (S1) cannot run here and A16 is
+  SKIPPED here.
 - The `check` workflow also runs `make check` from a clean checkout on
-  GitHub's Ubuntu 24.04 runner for every push. That machine has `/dev/kvm`,
-  which changes the result for A16; see `docs/BLOCKERS.md`.
+  GitHub's Ubuntu 24.04 runner for every push (x86_64, kernel 7.0, 4 CPUs,
+  KVM nested in a cloud VM). That machine has `/dev/kvm`: it is where
+  microVM mode was built against and where A16 runs. See `docs/BLOCKERS.md`
+  for what follows from not having it on the build machine.
+- `virtiofsd` 1.10.0 from Ubuntu's packages was installed on the build
+  machine to try the file server's sandbox without a VM. It is listed in
+  `.devcontainer/Dockerfile`.
 - The kernel has no IPv6. IPv6 address rules are covered by unit tests on the
   address classifier, not by live connections.
 
@@ -30,7 +36,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M7 Connectors, outbox, journal | done |
 | M8 Agent API and demo | done |
 | M9 Close out | done |
-| S1 MicroVM mode | not built: `/dev/kvm` is absent on the build machine |
+| S1 MicroVM mode | built: for amd64 hosts with KVM, with Cloud Hypervisor; tested on the `check` workflow's machine, because the build machine has no `/dev/kvm` |
 | S2 MCP | built: the agent API is also served as an MCP server, at `http://gate.polo.internal/mcp` |
 
 ### M0 Repository
@@ -436,11 +442,10 @@ is only visible to someone who kept a later head.
 
 **Cut, and why.**
 
-- **S1, microVM mode, was not built.** The build machine has no `/dev/kvm`,
-  so it could not have been run or tested there. A16 is therefore SKIPPED
-  here, as the brief provides. On a machine that does have `/dev/kvm`, A16 is
-  reported as FAIL, because the production boundary is missing and a skip
-  would hide that. `docs/BLOCKERS.md` has the evidence and the open question.
+- **S1, microVM mode, was not part of this milestone.** The build machine
+  has no `/dev/kvm`, so at this point it had not been built, A16 was SKIPPED
+  here and FAIL on machines with `/dev/kvm`. It was built afterwards on a
+  machine that has KVM; see the section S1 below.
 - **S2, the agent API as an MCP server, was not part of this milestone.** It
   is additive and was left for after the required criteria. It was built
   next; see the section S2 below.
@@ -453,6 +458,188 @@ is only visible to someone who kept a later head.
   M2 were written in the main session on its strongest model, with tests
   first and with each property checked by breaking the code on purpose, but
   they have not had a review by a second reader.
+
+### S1 MicroVM mode
+
+Stretch goal S1: microVM mode with Firecracker or Cloud Hypervisor, selected
+by `POLO_ISOLATION=microvm`, passing the same criteria. The owner of this
+repository chose Cloud Hypervisor (it has virtio-fs, so a world's files can
+stay what they are on the host) and approved its binary as a third pinned
+download. The machine this slice was written on has no `/dev/kvm`, so every
+run of this mode happened on the `check` workflow's machine: first on a
+scratch branch of this repository, which the owner allowed for that purpose,
+and then on the working branch.
+
+**Built.**
+
+- `internal/microvm`: the pins (Cloud Hypervisor v55.0; the Ubuntu 24.04
+  kernel 6.8.0-31 and four of its modules, from two Ubuntu packages) and the
+  builder of the guest's initramfs. `tools/fetchrootfs -microvm` and `make
+  microvm` download and verify them; the packages are also checked against
+  Ubuntu's package index.
+- `internal/worldinit/vm.go`: the init of a world's VM. It is `polod`'s own
+  binary run as `/init`: it loads the modules, mounts the world's files as
+  the root, builds `/proc`, `/dev` and `/run`, and gives up the same things
+  as the init of a namespace world. `internal/worldinit/frame.go` and
+  `internal/vsock`: the channel between `polod` and that init.
+- `internal/worldinit/host.go`: the launchers of the two host processes a VM
+  world has. The VM monitor gets one unprivileged id, no capability in any
+  set, an empty network namespace and a file system of six entries. The file
+  server gets the world's own unprivileged ids, the capabilities a file
+  server needs and no others, an empty network namespace, and a file system
+  the launcher makes for it in memory: the world's files, a `/proc` of its
+  own, and the files of its own program, each a read-only mount of that one
+  file (`internal/microvm/program.go` asks the program's loader which files
+  those are). Before it becomes the file server the launcher reads its own
+  mount table and stops unless it holds exactly that. Neither process has
+  the host's file tree in its mount namespace. The file server did, until
+  the review of this code; see "Review findings".
+- `internal/world/microvm.go`: starting, stopping and running commands in a
+  world that is a VM; the link (a tap device in a network namespace no
+  process is in, with `polod`'s two listening sockets); `internal/netcfg`
+  gained what that needs. Checkpoint, rollback, fork, diff, merge and
+  recovery are unchanged code: a world's files are the same layers on the
+  host in both modes.
+- `internal/daemon/microvm.go`: what `polod` checks before the first world
+  starts in this mode (KVM, the pinned files against their checksums, the
+  file server), its own copies of the checked files, and the `microvm.ready`
+  entry in the record. `polod` asked for this mode never falls back to
+  namespaces.
+- A16, as the brief defines it: `TestA16_MicroVM` runs every acceptance test
+  of A4 to A14, unchanged, a second time in a sandbox where every `polod`
+  runs in microVM mode, and passes only if all of them pass and none is
+  skipped. Where a test looks at a world from the host, it asserts what must
+  hold in this mode: that the world's two host processes are the only ones,
+  that the monitor holds no capability and the file server only its own,
+  that both run under `no_new_privs`, a system-call filter and namespaces of
+  their own, that neither can name a host file or `polod`'s state, that the
+  whole mount namespace of each, seen from the namespace's own root, holds
+  what was made for it and nothing else, that neither has a network, and
+  that the guest's only route is its link to the gate. When it passes it
+  prints what each of those tests recorded in this mode.
+- Two tests that need no VM, and so run wherever `make check` does
+  (`internal/world/hostjail_test.go`, as root). Each starts a stand-in
+  program (`cmd/breakout`) through the real launcher, with the real
+  namespaces and ids, in the place of the file server or of the VM monitor.
+  The stand-in behaves as if the guest had taken it over: it leaves the
+  directory a file server confines itself to, through the descriptor the
+  real one keeps and by changing its root again, and then tries to read a
+  file of the host, write to a directory of the host that anyone may write
+  to, change a file it was given, create namespaces, raise the limit on
+  them, mount and unmount. It has no system-call filter, so it can try more
+  than the real programs could. The tests pass only if all of that fails
+  and what it found is exactly the file system made for it. The launchers
+  were then broken on purpose in eleven ways, one at a time (the host's
+  tree not dropped, the file system left writable, a file left writable, a
+  capability too many, namespaces not forbidden, and so on): each made one
+  of the two tests fail.
+- A test that a world sees at once what the host writes into it, and the
+  host what the world writes: a file rewritten, a name that was missing a
+  moment ago, a directory that grew. A16 runs it with every world a VM. It
+  was seen to fail there: on a scratch commit that let the guest cache
+  files, on purpose, the world still read the old content of a file the
+  host had just rewritten, and seven tests of A5, A6 and A14 failed with it.
+- Every process `polod` starts for a world, in either mode, is started
+  with a new, empty session keyring (`ownSessionKeyring` in
+  `internal/world`), and the file server's listening socket is made in a
+  network namespace of its own that holds nothing. Both came out of a
+  second review; see "Review findings". The test bed now starts every
+  `polod` with a session keyring that holds a key, as a login session
+  might, and a new A4 test looks for that key from inside a world, as root,
+  as another user and in a fork, in both modes.
+- `internal/sysx/thread.go`: code that changes the namespace of the thread
+  it runs on now runs on a thread that ends with it and is never the main
+  thread of the process. `polod` uses it where it enters a world's network
+  namespace (namespace mode) and where it makes the link's namespace
+  (microVM mode), and A4 now checks, in both modes, that no thread of
+  `polod` is left in a world's network namespace. See "A failed run" below
+  for how this was found.
+- A world is the same world in both modes, and a test says so: one made in
+  namespace mode is started by a `polod` in microVM mode with every file,
+  owner, mode and link as before and the same tree hash, is changed there as
+  root and as another user, is rolled back there to a checkpoint made in
+  namespace mode, and is started in namespace mode again.
+- What a world's host processes print, the guest's console included, is kept
+  as a bounded tail for when a start fails, and is read at `polod`'s own
+  pace: a guest that floods its console waits, and costs `polod` nothing.
+- Unit tests for the parts that need no VM: the frame format and its bounds,
+  the host side of a vsock connection against a stand-in hypervisor socket,
+  the capability sets, the initramfs builder, the pin checks, the tail
+  buffer, the list of files a program needs in order to start. The real
+  `virtiofsd` was also started by hand in the launcher's file system on the
+  build machine, where it runs but no VM does: it gets as far as waiting
+  for a VM to connect.
+- `make check` fetches the pinned files on an amd64 machine with `/dev/kvm`
+  and nowhere else. `make demo ISOLATION=microvm` runs the demo in this
+  mode, and the `check` workflow does that after `make check`. The workflow
+  installs `virtiofsd`.
+
+**A failed run, and what it was.** One run of the `check` workflow on
+correct code ended with A16 FAIL: three tests in microVM mode reported that
+no cgroup hierarchy was mounted. The same code passed in the runs before and
+after. The cause was in a test helper added for the review's second finding.
+It enters another process's mount namespace on a thread that is then thrown
+away; when the Go scheduler happened to give it the main thread of the test
+process, that thread could not be thrown away and stayed in the other
+namespace, and everything the test process later read through `/proc/self`
+described that namespace. The helper now uses `sysx.OnOwnThread`, which
+never uses the main thread, and checks afterwards that the test process is
+where it was. A unit test calls it 6400 times from 16 goroutines; with the
+old pattern that test failed each of the three times it was run. `polod`'s
+own code for network namespaces used the same pattern since M2. There the
+effect would have been one parked thread of `polod` left in a world's
+network namespace, running nothing; no test had noticed. It is fixed the
+same way.
+
+**A second failed run.** Another run on correct code ended with all sixteen
+criteria PASS and two unit tests of the outbox (M7) failed. Those tests ran
+the delivery loop for a fixed fraction of a second and then expected an
+item to have been delivered, or not yet: on a machine that stood still for
+a moment longer than their margin, they were wrong. They were reproduced on
+the build machine under heavy load (4 failures in 6 runs of the package).
+They now run the loop until what they expect has happened, and where
+something must not happen before its time they compare clock readings
+instead of counting on having looked early enough. What they assert is
+unchanged, and one assertion is new: the first attempt is not before the
+item's release time. Under the same load the package then passed 16 runs
+out of 16. Three bounds in other unit tests (`internal/vsock`,
+`internal/fakesvc`) were widened for the same reason.
+
+**Cut, and why.**
+
+- **amd64 only.** There are no pins for arm64 and nothing was run there. On
+  an arm64 host `polod` refuses the mode, and on an arm64 host with KVM A16
+  fails, as it should for a mode that is not built there.
+- **It cannot be run where it was written.** No `/dev/kvm` on the build
+  machine: A16 is SKIPPED there, as the brief provides, and every result for
+  this mode comes from the `check` workflow's machine (Ubuntu 24.04, kernel
+  7.0, KVM nested in a cloud VM). It was not run on bare metal or on any
+  other host.
+- **`virtiofsd` is the host's package, not pinned.** It was built and tested
+  with 1.10.0 from Ubuntu 24.04. The record says which binary ran.
+- **No system-call filter of the launchers' own.** The monitor and the file
+  server each install the filter their program brings, and that is all
+  there is between a taken-over one and the host's kernel. The file
+  server's `/proc` is a whole one, of its own PID namespace, because
+  `virtiofsd` reads a kernel limit there when it starts: it shows no other
+  process, and it shows what any unprivileged process can read there about
+  the host's kernel and machine.
+- **One VM size for all worlds, and no resource limits**, as in namespace
+  mode.
+- **No memory snapshots.** A checkpoint is of files; a rollback restarts
+  the VM.
+- **Nothing of a world's files is cached in the guest.** That keeps what the
+  guest sees and what `polod` checkpoints and writes the same thing, and it
+  costs speed, and with the file server used here it means that a file on
+  the world's root cannot be mapped into memory for shared writing: on the
+  `check` workflow's machine the call failed with "no such device", while
+  files in `/dev/shm` and `/run` could be mapped. `docs/DESIGN.md` section
+  4.7 and the roadmap say more.
+- **A distribution kernel as guest.** It boots in about a second. A kernel
+  built for the purpose would be smaller and faster and is not something
+  this slice may download or build.
+- **The S2 tests run in namespace mode only.** A16 is A4 to A14; the MCP
+  endpoint is the same code in both modes.
 
 ### S2 MCP
 
@@ -520,7 +707,8 @@ mirrored in HTTP headers).
 
 `make check` prints the authoritative list, with the evidence for each
 criterion in the test output above it. As of this commit, on the build
-machine (Linux x86_64, no `/dev/kvm`):
+machine (Linux x86_64, no `/dev/kvm`), and on the `check` workflow's machine
+(Linux x86_64 with `/dev/kvm`) where the two differ:
 
 | Criterion | State |
 |---|---|
@@ -539,16 +727,16 @@ machine (Linux x86_64, no `/dev/kvm`):
 | A13 Taint | PASS |
 | A14 Outbox and journal | PASS |
 | A15 Demo and docs | PASS |
-| A16 MicroVM (stretch) | SKIPPED on the build machine: `/dev/kvm` is absent, so microVM mode (S1) cannot run. FAIL on a machine that has `/dev/kvm`, because S1 is not built; see `docs/BLOCKERS.md` |
+| A16 MicroVM (stretch) | SKIPPED on the build machine: `/dev/kvm` is absent, so microVM mode (S1) cannot run there. PASS on the `check` workflow's machine, which has `/dev/kvm`: all tests of A4 to A14 pass there with every world a virtual machine; see `docs/BLOCKERS.md` |
 
 ## Delegation
 
 One entry for each subagent or workflow stage that was started, with the
-task, the model asked for, and why. Two subagents were started in the whole
-run and no workflow. Neither model was fixed by configuration or replaced.
+task, the model asked for, and why. Eight subagents were started in the
+whole run and no workflow. No model was fixed by configuration or replaced.
 The main session, on its own (the strongest) model, wrote everything else
-itself, including all code on a trust boundary. For S2 the answer is none:
-no subagent was started for it.
+itself, including all code on a trust boundary. No subagent wrote any part
+of S1 or S2; two reviewed them, and four read logs.
 
 - **M1, fake services.** Task: build `fakemail`, `fakeweb` and their shared
   request-log package (`cmd/fakemail`, `cmd/fakeweb`, `internal/fakesvc`) with
@@ -569,6 +757,43 @@ no subagent was started for it.
   two medium and four low findings on how `polod` handles world-controlled
   file trees, plus gaps in the tests. They are listed under "Review findings"
   below with what was done about each.
+- **S1 and S2, security review.** Task: an independent, adversarial review
+  of the code of microVM mode (the two launchers, `internal/world/microvm.go`,
+  the channel to the guest, the guest's init, the pinned files) and of the
+  MCP endpoint, and of whether the tests would catch a regression. Model
+  asked for: the session's own model (`model` left unset), the strongest
+  available. Why: reviews, and everything on a trust boundary, go to the
+  strongest model. The reviewer worked on a copy, ran its own experiments
+  there, and changed nothing in the repository. Outcome: one high finding,
+  shown by experiment (a file server taken over by its guest could read and
+  write host files as an unprivileged user), one medium finding (the A4
+  check could not have seen it), and two gaps in the tests. It found the
+  MCP endpoint and the rest of microVM mode sound. All four are listed
+  under "Review findings" below with what was done about each.
+- **S1, review of the fix.** Task: a second independent, adversarial review,
+  of the file server's new sandbox and what stands next to it: try to get out
+  as a file server that the guest has taken over, with no system-call filter;
+  judge whether the tests would catch a regression; check the two documents
+  for claims the code does not support. Model asked for: the session's own
+  model (`model` left unset), the strongest available. Why: a review of
+  trust-boundary code, by a reader who was told what the first review had
+  found and what the fix does, and nothing of how the fix was arrived at. It
+  worked on a copy and changed nothing in the repository. Outcome: it could
+  not leave the file server's file system by any way it tried. It found two
+  things beside it, both shown by experiment: one medium (a world had
+  `polod`'s session keyring, in both modes) and one low (the file server's
+  socket belonged to the host's network), and gaps in the tests and documents
+  to match. Listed under "Review findings" below.
+- **S1, reading logs of the `check` workflow** (four subagents, one for
+  each of four sets of runs). Task: fetch the log of a job and quote named
+  lines from it: the summary, the demo's output in microVM mode, the
+  evidence the tests printed, the output of failed tests. Model asked for:
+  `haiku`. Why: finding and reading, with one right answer and nothing to
+  judge; they wrote nothing in the repository, and the main session did
+  the diagnosing.
+  Outcome: the quoted lines. The first also reported that a passing A16
+  printed none of the evidence its tests had recorded in microVM mode,
+  which is why A16 now prints it.
 
 ## Review findings
 
@@ -592,3 +817,40 @@ part-way (added); a merge writing outside the parent through a planted link
 (added); recovery after an interrupted rollback (added); the probe of the
 init's descriptors could pass without testing anything if they could not be
 listed (now asserted that they can).
+
+From the review of S1 and S2 (see Delegation):
+
+| # | Finding | What was done |
+|---|---|---|
+| 1 | High. The launcher of the file server left the host's file tree in the file server's mount namespace. Only `virtiofsd`'s own change of root kept it to the world's files, and `virtiofsd` keeps a descriptor open from before that change. The reviewer ran a program in the launcher's sandbox that used only system calls `virtiofsd`'s own filter allows: through that descriptor it read a file of the host, listed the host's root directory and its processes, and created a file in a directory anyone may write to, all as the unprivileged id 2 000 000. `polod`'s state and other worlds' files stayed out of reach, behind directories only root may enter. | Fixed. The launcher now makes the file server's whole file system: the world's files, a `/proc` of its own and the files of its own program, read-only, and nothing else; the host's tree is dropped from its mount namespace (`internal/worldinit/host.go`). The tests were written first and seen to fail on the unchanged launcher, on the build machine and on the `check` workflow's machine (A16 FAIL there), then to pass. |
+| 2 | Medium. In microVM mode A4 looked at the file server through `/proc/<pid>/root`. That is the root the process gave itself, so the test saw the world's files and could not have seen finding 1. | Fixed. A4 in microVM mode now enters the mount namespace of each of the two host processes and looks from the namespace's own root, at every mount and every name. The file server's must be the world's files, `/proc`, and the files `polod` recorded for its program, each a read-only mount of one file; the monitor's must be its ten names with three read-only files. |
+| 3 | Gap in the tests. Nothing made a file server or a VM monitor that had been taken over try to get out. | Added: `cmd/breakout` and the two tests described under S1, which run on any machine as root, and eleven ways of breaking the launchers that each make one of them fail. |
+| 4 | Gap in the tests. That a world in microVM mode sees at once what the host writes into its files, which is what `--cache=never` is for, was not asserted. | Added: `TestWorlds_AWorldSeesAtOnceWhatTheHostWrites`, in both modes. |
+
+What the review found sound, after trying: that the MCP endpoint gives a
+world nothing the agent API does not (owner-only actions, other worlds'
+approvals, grants, outbox items and forks), its handling of the protocol,
+and its rate limit; in microVM mode, how `polod` handles what the guest and
+its two host processes send it (frames, the socket it connects to, the
+output it keeps), the life cycle of a start that fails half-way, the pinned
+files, the monitor's file system, and the capability code now shared with
+namespace mode, which behaves there as before.
+
+From the second review, of the fix for finding 1 above (see Delegation). The
+reviewer could not leave the file server's new file system. Beside it:
+
+| # | Finding | What was done |
+|---|---|---|
+| 5 | Medium. The kernel hands a process's session keyring to every process it starts, across user namespaces too, and nothing gave a world another one. The two host processes of a VM world had the keyring `polod` was started with, could read, change and add keys there, and could reach each other's world through it. The same was true of every process in a world in namespace mode, since M2: an agent could read the keys of the session `polod` was started in. `polod` itself keeps nothing in a keyring, so what was exposed depended on how `polod` was started. | Fixed, in both modes. The thread that starts a world's init, a file server or a VM monitor first takes a new, empty session keyring, and the process has that one. Tests written first and seen to fail: a new A4 test starts `polod` with a keyring that holds a key and looks for it from inside a world, as root, as another user and in a fork (before the fix it read the key in namespace mode); the stand-in for a taken-over host process looks for the key of whoever started it, and adds one of its own that must not turn up there. |
+| 6 | Low. The file server's listening socket was made by `polod` in the host's network namespace. A socket belongs to the network it was made in, so a taken-over file server could ask through that descriptor for the names and addresses of the host's interfaces, although its own network namespace is empty. | Fixed. The socket is made in a network namespace of its own that holds nothing. Test written first and seen to fail: the stand-in asks every socket it was started with which interfaces it can name, and only a loopback may come back. |
+| 7 | Information. The file server's `/proc` shows more of the host than the design listed: the names and sizes of disks and the list of devices, besides the kernel's version, command line, memory and load. All of it is what any unprivileged process on the host can read. | The documents now list it. A `/proc` cut down to the file server's own entries stays on the roadmap; the `virtiofsd` used here needs one kernel limit from the whole one. |
+| 8 | Gaps in the tests: nothing about keyrings, nothing about the network a handed-over socket belongs to, and the stand-in's list of allowed descriptors was loose enough to let a process descriptor pass. | Added with findings 5 and 6; the list of descriptors now names the two kinds the Go runtime opens and no others. |
+
+What the second review tried that held: every way out of the file server's
+file system it could think of (the kept descriptor, changing root again,
+`pivot_root`, joining or creating namespaces, remounting, file handles,
+planted links, pipes and deep trees in the world's files, a directory of the
+host mounted inside the world's files beforehand); the launcher's own check
+of its mount table; surviving the end of the world's cgroup; descriptors
+left over from the launcher; and making `polod` misbehave through the list
+of the file server's program files.

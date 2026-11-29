@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -341,36 +340,8 @@ type capData struct {
 // world may have. Every later process of the world is a descendant and can
 // only have less.
 func dropPrivileges() error {
-	keep := KeepMask()
-
-	lastCap := 63
-	if data, err := os.ReadFile("/proc/sys/kernel/cap_last_cap"); err == nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && n > 0 && n < 64 {
-			lastCap = n
-		}
-	}
-	for c := 0; c <= lastCap; c++ {
-		if keep&(1<<uint(c)) != 0 {
-			continue
-		}
-		if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prCapbsetDrop, uintptr(c), 0); errno != 0 && errno != syscall.EINVAL {
-			return fmt.Errorf("drop capability %d from the bounding set: %w", c, errno)
-		}
-	}
-	if _, _, errno := syscall.AllThreadsSyscall6(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClearAll, 0, 0, 0, 0); errno != 0 {
-		return fmt.Errorf("clear ambient capabilities: %w", errno)
-	}
-
-	hdr := capHeader{version: capabilityVersion3}
-	data := [2]capData{
-		{effective: uint32(keep), permitted: uint32(keep)},
-		{effective: uint32(keep >> 32), permitted: uint32(keep >> 32)},
-	}
-	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0])), 0); errno != 0 {
-		return fmt.Errorf("capset: %w", errno)
-	}
-	if _, _, errno := syscall.AllThreadsSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
-		return fmt.Errorf("no_new_privs: %w", errno)
+	if err := limitCaps(KeepMask()); err != nil {
+		return err
 	}
 	// Not dumpable: the world's processes run as the same user as the
 	// init, and this is what keeps them from attaching to it or reading

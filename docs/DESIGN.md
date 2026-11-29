@@ -69,9 +69,11 @@ These four statements are the design. Everything else follows from them.
    live in `polod` on the host.** No world can read or write them.
 3. **A world has exactly one network path: to the gatekeeper.**
 4. **Namespace mode shares the host kernel. It is a development boundary.**
-   The production boundary is a microVM per world (stretch S1, not built in
-   this slice unless `docs/STATUS.md` says otherwise). Nothing in this
-   repository claims more than that.
+   The production boundary is a microVM per world. That is microVM mode
+   (stretch S1, section 4.7), built for amd64 hosts with KVM and selected
+   with `POLO_ISOLATION=microvm`. Nothing in this repository claims more for
+   namespace mode than a development boundary, and section 4.7 says what
+   microVM mode does and does not rest on.
 
 ## 3. Processes and channels
 
@@ -108,6 +110,10 @@ There are two binaries.
 The owner socket is a path on the host filesystem. A world has its own mount
 namespace and its own root, so the path does not exist there, and the owner API
 is served on no TCP port at all.
+
+The picture is namespace mode. In microVM mode the lower box is a virtual
+machine, the control socketpair is a vsock connection, and two more host
+processes appear; section 4.7 has that picture.
 
 ## 4. Worlds
 
@@ -157,18 +163,28 @@ namespaces**, plus a cgroup namespace.
   unreachable by any path. The root overlay is mounted `nodev` and `nosuid`.
 - **PID namespace.** The world sees only its own processes. Stopping a world
   kills its init, and the kernel then kills every process in the namespace.
-- **Network namespace.** It contains a loopback interface and nothing else: no
-  virtual cable, no bridge, no route to anywhere. `polod` enters the namespace
-  once to create two listening sockets (the agent API and the proxy) and then
-  serves them from the host side. This is the world's only network path. A
-  connection's world is known from the listener that accepted it, so a world
-  cannot pretend to be another.
+- **Network namespace.** It contains a loopback interface and nothing else:
+  no virtual cable, no bridge, no route to anywhere. `polod` enters the
+  namespace once to create two listening sockets (the agent API and the
+  proxy) and then serves them from the host side. It enters on a thread that
+  is used for nothing else and ends with that work, and that is never the
+  main thread of `polod`, which could not be ended
+  (`internal/sysx/thread.go`): no thread of `polod` stays in a world's
+  network namespace. This is the world's only network path. A connection's
+  world is known from the listener that accepted it, so a world cannot
+  pretend to be another.
 - **Reduced capabilities.** Before any agent code runs, the init drops the
   capability bounding set to a short list (no `CAP_SYS_ADMIN`, `CAP_NET_ADMIN`,
   `CAP_NET_RAW`, `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_MKNOD` and so on),
   sets `no_new_privs`, forbids nested user namespaces, and makes itself
   non-dumpable. Every process in the world descends from the init and inherits
   these limits.
+- **Session keyring.** The kernel keeps keys for a login session in a
+  keyring and hands that keyring to every process the session starts, across
+  user namespaces too. `polod` may be started in a session that has keys.
+  So the thread that starts a world's init first takes a new, empty session
+  keyring, and the init and every process of the world have that one. Each
+  world has its own.
 - **cgroup.** Each world's processes sit in their own cgroup (v2), which
   `polod` uses to freeze the world for a consistent checkpoint and to kill it.
 
@@ -265,6 +281,189 @@ take several steps (`recover.go`):
   `polod` cleans up, keeps the labels of both, records
   `world.rollback.interrupted` and alerts the owner to run it again, which
   also finishes undoing outside effects.
+
+### 4.7 Isolation in microVM mode
+
+With `POLO_ISOLATION=microvm` a world is a virtual machine. This is stretch
+goal S1 and the boundary the design means for production: the world's
+processes run on a kernel of their own, and what stands between them and the
+host is a hypervisor's device model instead of the host kernel's whole
+system-call surface.
+
+**What does not change.** A world is still a stack of layers on the host
+(section 4.2), mounted by `polod`. Checkpoint, rollback, fork, diff, merge,
+discard, the tree hash and recovery (sections 4.4 to 4.6) are the same code
+working on the same files. The gatekeeper, the vault, grants, taint, the
+outbox and the record do not know which mode a world runs in. A world's only
+network path is still the pair of sockets handed to the gatekeeper. Only
+what runs the world's processes differs.
+
+**What a running world is, on the host** (`internal/world/microvm.go`):
+
+```
+   polod (root)
+     |  vsock: one connection per request to the init in the VM
+     |
+     +-- network namespace with no process in it:
+     |     tap device, 10.77.0.1/30  <->  the VM's one network device
+     |     polod's two listening sockets (agent API, proxy)
+     |
+     +-- cgroup of the world
+           |
+           +-- VM monitor (Cloud Hypervisor, pinned)
+           |     one unprivileged id of its own, no capability, ever
+           |     its whole filesystem: kernel, initramfs, /dev/kvm,
+           |     /dev/urandom, two sockets
+           |     empty network namespace; holds the tap's descriptor
+           |
+           +-- file server (virtiofsd)
+                 the world's unprivileged ids (0 inside = 2 000 000 outside)
+                 its whole filesystem: the world's files, a /proc of its
+                 own, the files of its own program (read-only)
+                 empty network namespace
+```
+
+- **The VM monitor** is the pinned Cloud Hypervisor binary. `polod` starts
+  itself again as a launcher (`polod world-vmm`, `internal/worldinit/host.go`)
+  in new user, mount, PID, network, IPC, UTS and cgroup namespaces. The
+  launcher makes a directory `polod` prepared its root with `pivot_root`,
+  forbids further namespaces, drops every capability from every set
+  including the bounding set, sets `no_new_privs`, and becomes the monitor.
+  The directory is a small file system of its own that holds the monitor's
+  program, the guest kernel and initramfs (read-only), a device node for KVM
+  that only the monitor's id can open, `/dev/urandom`, and two directories
+  for two sockets. The monitor then applies its own system-call filters. Its
+  host id (2 065 536) is used for nothing else. A guest that breaks out of
+  the VM lands in this process.
+- **The file server** is `virtiofsd`, from the host's packages. A VM cannot
+  mount host directories, so something on the host has to serve the world's
+  files to it, and that something does what the guest asks all day. It is
+  started through a second launcher (`polod world-fs`) in the same set of
+  new namespaces, with the id mapping of a namespace world: id 0 inside is
+  2 000 000 outside. A file therefore has the same owner on the host in both
+  modes, and a world can be checkpointed in one mode and started in the
+  other. The launcher makes the file server's whole filesystem, in memory: a
+  copy of the world's root mount at `/world`, a `/proc` of the file server's
+  own PID namespace, and the files of the file server's own program, each
+  one a read-only mount of that one file at the path it has on the host.
+  Which files those are is asked of the program's loader, once, when `polod`
+  starts (`internal/microvm/program.go`): the program, the loader, and the
+  libraries the loader lists; the list is in the record. The launcher makes
+  that filesystem read-only and its root with `pivot_root`, drops the host's
+  tree, and then reads its own mount table: unless that holds exactly one
+  root, the world's files, one `/proc` and one mount for each of those
+  files, it stops and the world does not start. It forbids further
+  namespaces, cuts the bounding set to what a file server needs, sets
+  `no_new_privs` and becomes `virtiofsd`. `virtiofsd` then makes `/world`
+  its root, drops the two capabilities it needed for that, empties its
+  bounding set and applies its own system-call filter. Its own change of
+  root is a second wall and not the only one: it keeps a descriptor of
+  `/proc/self/fd` open that was opened before, and a file server that the
+  guest has taken over can leave `/world` through it. What it finds then is
+  the launcher's filesystem, which holds nothing of the host but the
+  program's own files. It runs with `--cache=never`: the guest keeps no copy
+  of file data or names, because `polod` also writes to these files (`polo
+  world put`, a merge) and what it writes must be what the guest sees next.
+  That also means nothing a command has written is still only in the guest
+  when the world is frozen for a checkpoint.
+- **The link.** `polod` makes a network namespace that no process is ever in,
+  creates a tap device there with the gate's address, and creates its two
+  listening sockets there. The thread that does this ends with the work, as
+  in namespace mode, so no thread of `polod` stays there either. The monitor
+  is handed the tap's descriptor and lives in an empty network namespace of
+  its own; so does the file server. Inside the VM there is `lo` and one
+  device with the other address of a two-address network. IPv6 is off in the
+  link's namespace.
+- **What else they are started with.** Each of the two is started with a
+  new, empty session keyring, like a world's init in namespace mode, and
+  not with `polod`'s. The file server's listening socket is made in a
+  network namespace of its own that holds nothing: a socket belongs to the
+  network it was made in, and the names and addresses of that network's
+  interfaces can be asked for through it by whoever holds it.
+- **The cgroup** holds the monitor and the file server. Freezing it stops
+  the vCPUs and the file server together, which is how a running world is
+  made quiet for a checkpoint; killing it ends the world. Both processes are
+  also killed by the kernel if `polod` dies.
+
+**Inside the VM** (`internal/worldinit/vm.go`). The guest kernel is the
+pinned Ubuntu kernel. Its initramfs is built by `polod` at start and holds
+two things: `polod`'s own binary as `/init`, and the four pinned kernel
+modules for vsock and virtio-fs. The init loads the modules, waits for
+`polod`'s configuration, mounts the world's files as the root (no devices,
+no set-id), builds the same `/proc`, `/dev` and `/run` as in namespace mode,
+and then gives up the same things: the same capability set, `no_new_privs`,
+no new namespaces, not dumpable, the same masked parts of `/proc`. A world
+looks the same from inside in both modes, and the A4 tests assert the same
+things there. The boundary, though, is the VM and not the init: everything
+in the guest, kernel included, is the world's.
+
+**The channel.** `polod` reaches the init through the hypervisor's vsock
+device: a Unix socket the monitor creates in its own directory. `polod`
+opens that socket without following links, checks that it is a socket, and
+connects through the descriptor, so the monitor cannot point it elsewhere.
+One connection carries one request; a command's standard streams travel on
+its connection as frames of bounded size (`internal/worldinit/frame.go`). A
+signal for a running command is a request on a connection of its own. What
+comes back is treated as the world's: it carries exit statuses and output
+of the world's own commands and is believed for nothing else.
+
+**The pinned files** (`internal/microvm/pins.json`). The hypervisor is one
+static binary from its project's release, pinned by SHA-256. The kernel and
+its modules come out of two Ubuntu packages, each pinned by SHA-256 and
+checked against Ubuntu's published package index, and each file taken out of
+them is pinned again. `make microvm` fetches them (`tools/fetchrootfs`). At
+start `polod` reads the files, checks every one against its pin, and writes
+its own copies into its state directory; worlds are given those copies
+through open descriptors. `virtiofsd` is not pinned: it is the host's
+package, and which binary ran (path, version, SHA-256, and the files of the
+host it is given in order to start) is in the record under `microvm.ready`.
+
+**What is trusted in this mode, and how far.** The hypervisor and KVM are
+the boundary. `virtiofsd` is trusted to keep the guest inside the world's
+files; if it failed at that, it would still be an unprivileged id with a
+handful of capabilities over the world's ids only, with no network, in a
+filesystem that holds the world's files, a `/proc` that shows no process
+but itself, and its own program's files, read-only. Two tests put a program
+in the place of the file server and of the monitor that tries to get out,
+with no system-call filter to hold it back (`internal/world/hostjail_test.go`,
+`cmd/breakout`), and A4 in microVM mode looks at the real ones' mount
+namespaces from the namespaces' own roots. The guest kernel and everything
+else in the VM are not trusted at all. `docs/THREAT_MODEL.md` states the
+claim.
+
+**Limits, stated plainly.**
+
+- amd64 only. There are no pins for arm64 and no machine it was tested on;
+  on arm64 `polod` refuses `POLO_ISOLATION=microvm`.
+- Built and tested with Cloud Hypervisor v55.0, Linux 6.8.0-31 as guest and
+  virtiofsd 1.10.0 on a host with kernel 7.0, on the `check` workflow's
+  machine, which is itself a VM (nested KVM). It could not be run on the
+  machine this slice was written on, which has no `/dev/kvm`.
+- A world's VM has a fixed size (`POLO_MICROVM_MEMORY_MB`, default 512, and
+  `POLO_MICROVM_CPUS`, default 1), and the cgroup sets no limits.
+- No memory snapshots: a checkpoint is of the files, as in namespace mode,
+  and a rollback restarts the VM.
+- Starting a world takes about a second longer than in namespace mode, and
+  file access is slower: nothing is cached in the guest.
+- Because nothing is cached in the guest, a file on the world's root cannot
+  be mapped into memory for shared writing there: with the file server used
+  here the call fails with "no such device". Private mappings, which is how
+  programs and libraries are loaded, work. Software that needs shared
+  writable mappings, a database in write-ahead-log mode for one, has to keep
+  those files in `/dev/shm` or `/run`, which are the guest's own memory in
+  both modes. The test that moves a world between the modes tries all three
+  places and reports what happened.
+- The launchers install no system-call filter of their own; the monitor and
+  the file server each install theirs. Between a file server that has been
+  taken over and the host's kernel there is that filter and nothing of this
+  project's.
+- The file server's `/proc` is a whole one, of its own PID namespace: the
+  version of `virtiofsd` used here reads a limit of the kernel there when it
+  starts, so one cut down to the process's own entries will not do. It shows
+  no other process. It does show what any unprivileged process on the host
+  can read there about the kernel and the machine: version and command
+  line, memory and load figures, the names and sizes of disks, the list of
+  devices.
 
 ## 5. The gatekeeper
 

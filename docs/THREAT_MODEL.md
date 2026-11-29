@@ -41,20 +41,28 @@ have no CPU, memory or disk quota in this slice).
    in `polod` on the host. No world can read or write them.
 3. A world has exactly one network path: to the gatekeeper.
 4. Namespace mode shares the host kernel. It is a development boundary. The
-   production boundary is a microVM per world.
+   production boundary is a microVM per world: microVM mode, section 4.1.
 
 ## 4. Controls, and the claim each one makes
 
-### 4.1 World isolation (namespace mode)
+### 4.1 World isolation
+
+There are two modes. Namespace mode first; microVM mode after it.
+
+
+**Namespace mode** (the default).
 
 **Claim.** A world cannot read host files, see host processes, act as a
 privileged host user, open a network connection to anything but the
-gatekeeper, or reach the owner socket.
+gatekeeper, reach the owner socket, or find the keys of the session `polod`
+was started in.
 
 **How.** User, mount, PID, UTS, IPC and network namespaces; `pivot_root`; a
 network namespace with only a loopback interface, into which `polod` places
 its own listeners; world root mapped to an unprivileged host id; a reduced
-capability bounding set, `no_new_privs`, and no nested user namespaces.
+capability bounding set, `no_new_privs`, and no nested user namespaces; a
+session keyring of the world's own, because the kernel would otherwise hand
+on `polod`'s.
 
 **Not claimed.**
 
@@ -62,7 +70,10 @@ capability bounding set, `no_new_privs`, and no nested user namespaces.
   unprivileged user namespace is a host compromise. There is no seccomp filter
   in this slice. This is why namespace mode is called a development boundary.
 - All worlds share one id range on the host. Worlds are separated from each
-  other by their namespaces, not by distinct ids.
+  other by their namespaces, not by distinct ids. What the kernel counts
+  per user id is therefore counted for all worlds together: the quota of
+  keys a user may hold is one such thing, and a world that uses it up
+  keeps the others from adding keys to their own keyrings.
 - A world can read global, non-secret host facts through `/proc` (kernel
   version, load, memory totals), and the host paths of its own layer
   directories in its mount table.
@@ -80,11 +91,86 @@ capability bounding set, `no_new_privs`, and no nested user namespaces.
   earlier checkpoints and can still be rolled back to them, or discarded.
 - A world's own processes can send its init any signal. The init takes and
   drops them all; only `polod` ends a world, from outside.
+- What the kernel does with a process that crashes is decided by the host:
+  where the host hands core dumps to a program, a process of a world that
+  crashes is handed to that program, which runs on the host with the
+  crashed process's memory as its input. Nothing here turns that off. The
+  same goes for the two host processes of a world in microVM mode.
 - The tree hash that a rollback is checked against covers names, types,
   modes, owners, sizes, times, link targets, visible extended attributes and
   file content. It does not cover which names are hard links to one file.
 - A rollback, and a merge that fails, stop and restart the world's processes.
   Process memory is not checkpointed.
+
+**MicroVM mode** (`POLO_ISOLATION=microvm`, `docs/DESIGN.md` section 4.7).
+The same claim on a different footing, and what follows replaces the first
+item above: the kernel is not shared.
+
+**Claim.** As above. In addition: no process of the world runs on the host's
+kernel. What a world can reach of the host is the hypervisor's devices (a
+network device, a file system device, a vsock device, a random number
+source, a serial port) and KVM underneath them. The two host processes that
+work for the guest are confined on their own account: the VM monitor is one
+unprivileged id with no capability in any set, a file system of a kernel, a
+device node and two sockets, and no network; the file server is the world's
+own unprivileged ids, in a file system that holds the world's files, a
+`/proc` of its own and the files of its own program and nothing else of the
+host, with no network. Neither has `polod`'s session keyring, or a socket
+that was made in the host's network. A guest that takes over either does
+not thereby reach host files, another world, or `polod`.
+
+**How.** KVM and Cloud Hypervisor, pinned by SHA-256, with its system-call
+filters on. The guest kernel and its modules, pinned and checked the same
+way. Launchers that build each host process's sandbox before it starts: new
+user, mount, PID, network, IPC, UTS and cgroup namespaces, a file system
+made for that one process as its root (`pivot_root`), with the host's tree
+dropped from its mount namespace, no nested namespaces, bounding sets cut
+down, `no_new_privs`. A link that is a tap device in a network namespace
+with no process in it. The A4 tests check these things on the host as well
+as from inside: in microVM mode they look at each host process's whole
+mount namespace from the namespace's own root. Two more tests, which need
+no VM and run wherever `make check` does, start a program in the place of
+each of the two through the real launcher and let it try to get out
+(through the descriptor the file server keeps, by changing its root again,
+by creating namespaces, by mounting); it has no system-call filter, so it
+can try more than the real programs could.
+
+**Not claimed.**
+
+- KVM, the hypervisor and the host kernel's part in virtualisation are
+  trusted. A flaw there is a way out of the VM. The monitor's confinement is
+  there to make such a way out worth less; nobody but this project's own
+  tests has attacked it.
+- `virtiofsd` is trusted to keep the guest inside the world's files. It
+  handles the guest's requests all day. If it were taken over, what is left
+  is an unprivileged host id with a few capabilities over the world's own
+  ids, no network, and a file system that holds the world's files, a `/proc`
+  of its own and its program's files, read-only. That is what the tests
+  show. What stands between such a process and the host's kernel is then
+  the system-call filter `virtiofsd` installed for itself, which is its own
+  and not this project's, and the kernel's handling of an unprivileged id
+  in a user namespace, as for a world in namespace mode. Its `/proc` shows
+  what any unprivileged process can read about the host's kernel and
+  machine (version, command line, memory and load figures, disks, devices),
+  and no other process. It is the host's package
+  and is not pinned; the record says which binary ran and which files of the
+  host it was given.
+- Nothing is claimed about side channels between a VM and the host or
+  between VMs: timing, caches, speculative execution.
+- There are no resource limits beyond the VM's fixed memory size. The file
+  server and the monitor are not limited, and a world can still fill the
+  disk.
+- The hardening the init applies inside the VM (capabilities, no nested
+  namespaces) makes a world behave the same in both modes. It is not part of
+  the boundary: the guest kernel is the world's.
+- The guest's clock, CPU model and memory size are visible to it. The paths
+  of its layers on the host are not, unlike in namespace mode.
+- amd64 only, and tested on one kind of host (the `check` workflow's
+  machine, where KVM is itself nested). On the machine this slice was
+  written on it cannot run.
+- The other items above hold here too: one id range for all worlds' files,
+  the limits on trees `polod` will read, what the tree hash covers, and that
+  a rollback restarts the world.
 
 ### 4.2 The gatekeeper
 

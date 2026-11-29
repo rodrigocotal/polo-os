@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"polo/internal/testbed"
@@ -11,6 +12,17 @@ import (
 
 // bed is the sandbox every test in this package runs in.
 var bed *testbed.Bed
+
+// isolationEnv selects the isolation mode the tests run polod in. Unset, it
+// is namespace mode. "microvm" makes every world a VM.
+const isolationEnv = "POLO_TEST_ISOLATION"
+
+// prebuiltEnv names a directory of binaries to test instead of building them.
+const prebuiltEnv = "POLO_TEST_BIN"
+
+// microVM reports whether this run's worlds are VMs. Tests use it where
+// what they look at on the host differs between the two modes.
+func microVM() bool { return bed != nil && bed.MicroVMDir != "" }
 
 // TestMain builds the binaries from the working tree and then runs the whole
 // test binary again inside a throwaway mount, network and PID namespace.
@@ -31,16 +43,28 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "acceptance:", err)
 		os.Exit(1)
 	}
-	bin, err := testbed.BuildBinaries(root)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "acceptance:", err)
-		os.Exit(1)
+	// A16 runs this test binary a second time, against the binaries the
+	// first run built.
+	bin, built := os.Getenv(prebuiltEnv), false
+	if bin == "" {
+		if bin, err = testbed.BuildBinaries(root); err != nil {
+			fmt.Fprintln(os.Stderr, "acceptance:", err)
+			os.Exit(1)
+		}
+		built = true
 	}
-	code := testbed.Run(testbed.Options{
+	opts := testbed.Options{
 		BinDir:    bin,
 		RootfsDir: filepath.Join(root, ".cache", "rootfs"),
-	})
-	os.RemoveAll(bin)
+	}
+	// The same tests, with every world a VM: this is how A16 runs them.
+	if os.Getenv(isolationEnv) == "microvm" {
+		opts.MicroVMDir = filepath.Join(root, ".cache", "microvm", runtime.GOARCH)
+	}
+	code := testbed.Run(opts)
+	if built {
+		os.RemoveAll(bin)
+	}
 	os.Exit(code)
 }
 

@@ -98,6 +98,9 @@ type Daemon struct {
 	outboxDone chan struct{}
 	// mcpLimits bounds how fast each world may call tools; see agent_mcp.go.
 	mcpLimits mcpLimiter
+
+	// vmFiles is set in microVM mode; see microvm.go.
+	vmFiles *vmFiles
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.
@@ -151,9 +154,7 @@ func (d *Daemon) start() error {
 		return errors.New("polod must run as root: it creates namespaces, mounts and holds root-only keys")
 	}
 	switch d.cfg.Isolation {
-	case "namespace":
-	case "microvm":
-		return errors.New("POLO_ISOLATION=microvm: microVM mode (stretch S1) is not built in this slice; see docs/STATUS.md")
+	case world.IsolationNamespace, world.IsolationMicroVM:
 	default:
 		return fmt.Errorf("POLO_ISOLATION=%q: unknown isolation mode", d.cfg.Isolation)
 	}
@@ -277,7 +278,17 @@ func (d *Daemon) startWorlds() error {
 	if took := time.Since(began); took > 200*time.Millisecond {
 		d.log.Printf("unpacked the pinned base image in %s", took.Round(time.Millisecond))
 	}
+	// In microVM mode a missing piece is not a reason to run without
+	// worlds, and never a reason to run them some other way.
+	var vm *world.MicroVM
+	if d.cfg.Isolation == world.IsolationMicroVM {
+		if vm, err = d.prepareMicroVM(); err != nil {
+			return err
+		}
+	}
 	d.worlds, err = world.NewManager(world.Options{
+		Isolation:   d.cfg.Isolation,
+		VM:          vm,
 		Dir:         filepath.Join(d.cfg.StateDir, "worlds"),
 		LayerDir:    filepath.Join(d.cfg.StateDir, "layers"),
 		BaseDir:     base,
@@ -323,6 +334,7 @@ func (d *Daemon) stop() {
 }
 
 func (d *Daemon) close() {
+	d.vmFiles.close()
 	if d.rec != nil {
 		d.rec.Close()
 	}
