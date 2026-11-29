@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"runtime"
 	"strings"
 	"syscall"
@@ -317,60 +318,62 @@ func traced(dir, name, path string, args ...string) *exec.Cmd {
 
 var (
 	traceLineRE = regexp.MustCompile(`^\d+\s+([a-z_0-9]+)\((.*)$`)
-	tracePathRE = regexp.MustCompile(`"((?:/|\.)[^"]*)"`)
+	tracePathRE = regexp.MustCompile(`"(/[^"]*)"`)
 )
 
-// traceSummary reduces an strace output to one line per distinct call and
-// path, with how often it was made and how the first one ended.
+// traceSummary reduces an strace output to: how often each system call was
+// made, every absolute path that was named, and the first calls in order.
 func traceSummary(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
-	type entry struct {
-		count int
-		first string
-	}
-	seen := map[string]*entry{}
-	var order []string
+	calls := map[string]int{}
+	paths := map[string]int{}
+	var pathOrder, head []string
 	for _, line := range strings.Split(string(data), "\n") {
 		m := traceLineRE.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
-		key := m[1]
+		calls[m[1]]++
 		if p := tracePathRE.FindStringSubmatch(m[2]); p != nil {
-			key += " " + p[1]
-		} else if m[1] == "madvise" || m[1] == "prctl" || m[1] == "clone" || m[1] == "clone3" || m[1] == "capget" {
-			// Too many distinct arguments to list; the name is enough.
-			if len(m[2]) > 24 {
-				key += " " + m[2][:24]
+			result := ""
+			if i := strings.LastIndex(line, " = "); i >= 0 {
+				result = line[i+3:]
 			}
-		} else {
-			rest := m[2]
-			if len(rest) > 110 {
-				rest = rest[:110]
+			if len(result) > 40 {
+				result = result[:40]
 			}
-			key += " " + rest
+			key := m[1] + " " + p[1] + " => " + result
+			if paths[key] == 0 {
+				pathOrder = append(pathOrder, key)
+			}
+			paths[key]++
 		}
-		if e := seen[key]; e != nil {
-			e.count++
-			continue
+		if len(head) < 160 && m[1] != "statx" && m[1] != "openat2" && m[1] != "madvise" {
+			if len(line) > 230 {
+				line = line[:230]
+			}
+			head = append(head, line)
 		}
-		result := ""
-		if i := strings.LastIndex(line, " = "); i >= 0 {
-			result = line[i+3:]
-		}
-		seen[key] = &entry{count: 1, first: result}
-		order = append(order, key)
 	}
+	var names []string
+	for name := range calls {
+		names = append(names, fmt.Sprintf("%s:%d", name, calls[name]))
+	}
+	sort.Strings(names)
 	var b strings.Builder
-	for i, key := range order {
-		if i >= 400 {
-			fmt.Fprintf(&b, "... and %d more\n", len(order)-i)
+	fmt.Fprintf(&b, "CALLS %s\n", strings.Join(names, " "))
+	for i, key := range pathOrder {
+		if i >= 220 {
+			fmt.Fprintf(&b, "PATH ... and %d more\n", len(pathOrder)-i)
 			break
 		}
-		fmt.Fprintf(&b, "%4dx %s  => %s\n", seen[key].count, key, seen[key].first)
+		fmt.Fprintf(&b, "PATH %dx %s\n", paths[key], key)
+	}
+	for _, line := range head {
+		fmt.Fprintf(&b, "HEAD %s\n", line)
 	}
 	return b.String()
 }
