@@ -135,6 +135,10 @@ type Meta struct {
 	Labels []string `json:"labels"`
 	// Task names what a fork was created to do. It ends when the world does.
 	Task string `json:"task,omitempty"`
+	// TaskID identifies the world's current task; empty means none. Grants
+	// with scope "task" end when it changes. A fork's task is its whole
+	// life.
+	TaskID string `json:"task_id,omitempty"`
 }
 
 // Info is a snapshot of a world for callers.
@@ -489,4 +493,35 @@ func (m *Manager) AddLabel(name, label string) (bool, error) {
 	sort.Strings(w.meta.Labels)
 	w.mu.Unlock()
 	return true, w.saveMeta()
+}
+
+// Task returns a world's current task and whether the world exists.
+func (m *Manager) Task(name string) (string, bool) {
+	w, err := m.get(name)
+	if err != nil {
+		return "", false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.meta.TaskID, true
+}
+
+// SetTask starts a task in a world, or with an empty id ends the current
+// one. Grants that were given for the previous task stop working.
+func (m *Manager) SetTask(name, id string) error {
+	if id != "" && !ValidName(id) {
+		return fmt.Errorf("%q is not a valid task name (lower-case letters, digits and '-')", id)
+	}
+	w, err := m.get(name)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	previous := w.meta.TaskID
+	w.meta.TaskID = id
+	w.mu.Unlock()
+	if _, err := m.record("world.task", name, map[string]any{"task": id, "previous": previous}); err != nil {
+		return err
+	}
+	return w.saveMeta()
 }

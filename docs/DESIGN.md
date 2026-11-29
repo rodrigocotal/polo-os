@@ -362,24 +362,42 @@ does not hand it to the world; the world sees its surrogate instead.
 
 An "ask" creates a pending approval. The owner sees the full request
 description over the owner socket (`polo approvals list`), never through the
-agent. The agent gets a refusal that names the approval and tells it to retry
-after the owner has decided.
+agent: the method and URL, the headers (surrogates masked), the purpose the
+agent states, the size and beginning of the body, and the world's labels. The
+agent gets a refusal that names the approval and tells it to retry after the
+owner has decided. It can read the status of its own approvals.
 
-A yes becomes a **grant** bound to one world, destination, method, path
-pattern and purpose, with a scope:
+A yes (`polo approvals approve ID --scope …`) becomes a **grant** bound to one
+world, destination (scheme, host, port), method, path and purpose, with a
+scope:
 
 | Scope | Meaning |
 |---|---|
-| `once` | exactly one matching request; also bound to the body the owner saw |
-| `task` | until the world's current task ends |
+| `once` | exactly one request, and exactly the one the owner saw: same query, same body |
+| `task` | until the world's current task ends (`polo world task`) |
 | `until` | until a time |
-| `standing` | until revoked |
+| `standing` | until revoked (`polo grants revoke`) |
+
+For a scope wider than `once` the owner may replace the exact path by a
+pattern that covers it. The purpose is an exact string. It is written by the
+agent, so it is a label the owner reads, not a proof.
 
 Grants live in `polod`, keyed to the world. The agent never holds a token it
-could forge or pass on. Matching is exact. A world may delegate a grant to its
-fork only with a scope and expiry no wider than its own; a delegated grant is
-valid only while its parent grant is, so revoking the parent's grant revokes
-the fork's. Nothing inside a world can approve anything.
+could forge or pass on: it sends the request again and finds that the
+gatekeeper now lets it through. Matching is exact, and finding and using a
+grant is one step, so several copies of a once-approved request cannot all
+get through.
+
+A world may **delegate** a grant to one of its own forks, through the agent
+API, with the same or a narrower scope and the same or an earlier expiry. The
+delegated grant covers the same requests. It is valid only while the grant it
+came from is valid, so revoking the parent's grant revokes the fork's; a
+delegated `once` grant shares its single use with its parent. A quarantine
+fork takes no grants.
+
+Nothing inside a world can approve anything. The agent API has no such
+endpoint, the owner API is not served on any port, and the owner socket is
+not reachable from a world.
 
 ## 8. Taint and quarantine
 

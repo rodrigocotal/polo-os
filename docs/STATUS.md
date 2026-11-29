@@ -22,7 +22,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M2 Worlds | done |
 | M3 Gatekeeper | done |
 | M4 Vault and surrogates | done |
-| M5 Approvals and grants | not started |
+| M5 Approvals and grants | done |
 | M6 Taint and quarantine | not started |
 | M7 Connectors, outbox, journal | not started |
 | M8 Agent API and demo | not started |
@@ -223,6 +223,47 @@ is only visible to someone who kept a later head.
 - A fork does not inherit its parent's bindings. The owner binds a secret to
   the worlds that need it; a quarantine fork can never be bound.
 
+### M5 Approvals and grants
+
+**Built.**
+
+- `internal/grants`: pending approvals and grants, persisted in `polod`'s
+  state and keyed to a world. An "ask" files an approval that carries the
+  full request (method, URL, headers with surrogates masked, the purpose the
+  agent states, the size, hash and start of the body, the world's labels).
+  The agent gets a refusal that names the approval and says to retry after
+  the owner has decided; it can read the status of its own approvals and
+  nothing else.
+- A yes becomes a grant bound to world, scheme, host, port, method, path and
+  purpose, matched exactly. Scopes: `once` (one request, and exactly the one
+  shown: same query and body; finding and using it is one atomic step),
+  `task` (until the world's current task ends), `until` a time, `standing`.
+  For scopes wider than `once` the owner may give a path pattern, which must
+  cover the request that was shown.
+- Delegation through the agent API: a world may pass one of its grants to one
+  of its own forks (never a quarantine fork) with the same or a narrower scope
+  and the same or an earlier expiry. A delegated grant is valid only while
+  every grant above it is; a delegated `once` shares its single use with the
+  grant it came from; revoking a grant revokes everything delegated from it.
+- `polo approvals list|show|approve|deny`, `polo grants list|revoke`,
+  `polo world task`. Everything shown that came from a world is made safe
+  for a terminal.
+- Agent API: `GET /v1/approvals`, `GET /v1/approvals/{id}`, `GET /v1/grants`,
+  `POST /v1/grants/{id}/delegate`; `GET /v1/rules` now lists pending
+  approvals and grants.
+- Acceptance tests A11, including six racing copies of a once-approved
+  request (exactly one goes out) and 13 attempts from inside two worlds to
+  approve, mint a grant or change policy.
+
+**Cut, and why.**
+
+- A request that needs approval is refused at once and retried by the agent
+  after the decision; the gatekeeper does not hold connections open while the
+  owner thinks.
+- A world's "task" is a name the owner sets (`polo world task`); a fork's
+  task is its whole life. There is no task model beyond that in this slice.
+- A world may have 32 approvals waiting; more are refused as denials.
+
 ## Acceptance criteria
 
 `make check` prints the authoritative list. As of this commit:
@@ -239,7 +280,7 @@ is only visible to someone who kept a later head.
 | A8 Policy and TLS | PASS |
 | A9 Private addresses | PASS |
 | A10 Surrogates | PASS |
-| A11 Grants | no tests yet |
+| A11 Grants | PASS |
 | A12 Circuit breaker | PASS |
 | A13 to A15 | no tests yet |
 | A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |

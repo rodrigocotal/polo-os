@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"polo/internal/gate"
+	"polo/internal/grants"
 	"polo/internal/ownerapi"
 	"polo/internal/policy"
 	"polo/internal/record"
@@ -83,6 +84,7 @@ type Daemon struct {
 	policy atomic.Pointer[policy.Policy]
 	alerts *alertStore
 	vault  *vault.Vault
+	grants *grants.Store
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.
@@ -187,6 +189,10 @@ func (d *Daemon) start() error {
 	if err != nil {
 		return fmt.Errorf("vault: %w", err)
 	}
+	d.grants, err = grants.Open(filepath.Join(d.cfg.StateDir, "grants.json"), d.recordEntry, d.worldTask)
+	if err != nil {
+		return fmt.Errorf("grants: %w", err)
+	}
 	d.gate, err = gate.New(gate.Config{
 		KeyDir:    filepath.Join(d.cfg.StateDir, "keys"),
 		StatePath: filepath.Join(d.cfg.StateDir, "breakers.json"),
@@ -196,6 +202,7 @@ func (d *Daemon) start() error {
 		Alert:     d.raiseAlert,
 		API:       d.agentAPI,
 		Vault:     d.vault,
+		Approvals: approver{d},
 		Log:       d.log,
 	})
 	if err != nil {
@@ -273,6 +280,7 @@ func (d *Daemon) routes() {
 	d.worldRoutes()
 	d.gateRoutes()
 	d.vaultRoutes()
+	d.grantRoutes()
 }
 
 func (d *Daemon) ownerStatus(r *http.Request) (any, error) {

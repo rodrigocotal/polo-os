@@ -68,7 +68,18 @@ type Config struct {
 	Resolver Resolver
 	// Vault holds the real credentials. It may be nil.
 	Vault Secrets
-	Log   *log.Logger
+	// Approvals is how the owner is asked and where grants are kept. It
+	// may be nil, in which case an "ask" stays unanswered.
+	Approvals Approvals
+	Log       *log.Logger
+}
+
+// Approvals is the gatekeeper's view of the owner's decisions.
+type Approvals interface {
+	// Use finds a valid grant that covers the request and uses it.
+	Use(req *Request) (grantID string, ok bool)
+	// Ask files the request for the owner and returns the approval's id.
+	Ask(req *Request, v Verdict, labels []string) (approvalID string, err error)
 }
 
 // Gate is the gatekeeper.
@@ -201,8 +212,11 @@ type Request struct {
 	Body    []byte
 	// Purpose is what the agent says the request is for.
 	Purpose string
-	// Via says how the request arrived: "proxy" or "connector".
-	Via string
+	// Via says how the request arrived: "proxy" or "connector". For a
+	// connector call, Connector and Action name it.
+	Via       string
+	Connector string
+	Action    string
 
 	// invalid is set when what the world sent is not an acceptable request.
 	invalid string
@@ -244,6 +258,7 @@ const (
 	CauseBadRequest   = "bad_request"
 	CauseUnknownWorld = "unknown_world"
 	CauseNoRecord     = "record_unavailable"
+	CauseQueueFull    = "approval_queue_full"
 )
 
 // Verdict is the gatekeeper's decision on one request.
@@ -256,6 +271,8 @@ type Verdict struct {
 	ApprovalID string
 	// Secret names the secret whose surrogate was misused.
 	Secret string
+	// Grant names the grant that allowed a request policy would ask about.
+	Grant string
 	// Seq is the position of the decision in the record.
 	Seq int64
 }
@@ -272,6 +289,8 @@ func nextStep(v Verdict) string {
 	case CauseApproval:
 		return "The owner has been asked on a separate channel. Wait for the decision (GET http://gate.polo.internal/v1/approvals/" + v.ApprovalID +
 			") and then send the same request again."
+	case CauseQueueFull:
+		return "This world already has as many approvals waiting as the owner will be shown. Stop asking and wait for the owner to decide."
 	case CausePaused:
 		return "Too many requests from this world were denied, so its egress is paused. Only the owner can resume it. Stop sending requests and wait."
 	case CauseAddress:
@@ -360,6 +379,9 @@ func (g *Gate) Decide(req *Request) Verdict {
 		// The name of the secret; never its value and never the token.
 		payload["secret"] = v.Secret
 	}
+	if v.Grant != "" {
+		payload["grant"] = v.Grant
+	}
 	if v.Cause == CauseSurrogate {
 		// The surrogate may be anywhere in the request; none of it is
 		// copied into the record.
@@ -407,10 +429,29 @@ func (g *Gate) evaluate(req *Request) Verdict {
 		return Verdict{Decision: policy.Deny, Cause: CauseDeniedByRule, Rule: res.Rule,
 			Detail: fmt.Sprintf("policy rule %s denies %s", res.Rule, clip(target, 300))}
 	case res.Decision == policy.Ask:
-		return Verdict{Decision: policy.Ask, Cause: CauseApproval, Rule: res.Rule,
-			Detail: fmt.Sprintf("policy rule %s requires the owner's approval for %s", res.Rule, clip(target, 300))}
+		return g.ask(req, info, Verdict{Decision: policy.Ask, Cause: CauseApproval, Rule: res.Rule,
+			Detail: fmt.Sprintf("policy rule %s requires the owner's approval for %s", res.Rule, clip(target, 300))})
 	}
 	return g.checkDestination(req, Verdict{Decision: policy.Allow, Rule: res.Rule})
+}
+
+// ask handles a request that needs the owner. If the owner has already said
+// yes to exactly this (a grant covers it), the request is allowed and the
+// grant is used. Otherwise the request is filed for the owner, on the owner
+// socket, and refused for now.
+func (g *Gate) ask(req *Request, info WorldInfo, v Verdict) Verdict {
+	if g.cfg.Approvals == nil {
+		return v
+	}
+	if grant, ok := g.cfg.Approvals.Use(req); ok {
+		return g.checkDestination(req, Verdict{Decision: policy.Allow, Rule: v.Rule, Grant: grant})
+	}
+	id, err := g.cfg.Approvals.Ask(req, v, info.Labels)
+	if err != nil {
+		return Verdict{Decision: policy.Deny, Cause: CauseQueueFull, Rule: v.Rule, Detail: err.Error()}
+	}
+	v.ApprovalID = id
+	return v
 }
 
 // checkDestination is the last step for a request that would be allowed: the

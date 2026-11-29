@@ -322,6 +322,7 @@ func (m *Manager) Fork(parent, name, checkpoint, kind, task string) (Info, error
 		// A fork inherits the labels its files had at the fork point.
 		Labels: append([]string{}, cp.Labels...),
 		Task:   task,
+		TaskID: "fork-" + name,
 	}}
 	if err := f.makeDirs(); err != nil {
 		os.RemoveAll(f.dir())
