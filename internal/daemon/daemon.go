@@ -96,6 +96,8 @@ type Daemon struct {
 	outbox     *outbox.Outbox
 	// outboxDone is closed when the outbox has stopped delivering.
 	outboxDone chan struct{}
+	// mcpLimits bounds how fast each world may call tools; see agent_mcp.go.
+	mcpLimits mcpLimiter
 }
 
 // Run starts polod and blocks until ctx is cancelled or startup fails.

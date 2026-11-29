@@ -31,7 +31,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M8 Agent API and demo | done |
 | M9 Close out | done |
 | S1 MicroVM mode | not built: `/dev/kvm` is absent on the build machine |
-| S2 MCP | not built: the required criteria came first, and there was no time left for it |
+| S2 MCP | built: the agent API is also served as an MCP server, at `http://gate.polo.internal/mcp` |
 
 ### M0 Repository
 
@@ -412,7 +412,8 @@ is only visible to someone who kept a later head.
 - Reports are a list the owner reads, like alerts; nothing is pushed.
 - An agent's output in a fork is dropped; a quarantine fork's only word is
   its result.
-- Stretch S2 (the agent API as an MCP server) was not built. See M9.
+- The agent API was plain HTTP and JSON only at this point. Stretch S2, the
+  same API as an MCP server, came after M9; see its own section below.
 
 ### M9 Close out
 
@@ -440,9 +441,9 @@ is only visible to someone who kept a later head.
   here, as the brief provides. On a machine that does have `/dev/kvm`, A16 is
   reported as FAIL, because the production boundary is missing and a skip
   would hide that. `docs/BLOCKERS.md` has the evidence and the open question.
-- **S2, the agent API as an MCP server, was not built.** The agent API is
-  plain HTTP and JSON; serving it over MCP as well is additive and was left
-  for after the required criteria.
+- **S2, the agent API as an MCP server, was not part of this milestone.** It
+  is additive and was left for after the required criteria. It was built
+  next; see the section S2 below.
 - The `check` workflow uses `actions/checkout@v4` and `actions/setup-go@v5`.
   They work; GitHub runs them with a deprecation warning about their Node
   version. They were left as they are.
@@ -452,6 +453,68 @@ is only visible to someone who kept a later head.
   M2 were written in the main session on its strongest model, with tests
   first and with each property checked by breaking the code on purpose, but
   they have not had a review by a second reader.
+
+### S2 MCP
+
+Stretch goal S2: serve the agent API as an MCP server as well, following the
+current MCP specification. The current revision is `2026-07-28`; its text was
+read from the specification's repository before any code was written, because
+it differs from earlier revisions in the ways that matter here (no
+`initialize` handshake, no sessions, request metadata in every request and
+mirrored in HTTP headers).
+
+**Built.**
+
+- `internal/mcp`: a server for that revision over Streamable HTTP, for a
+  fixed set of tools. `server/discover`, `tools/list`, `tools/call`; the
+  required `_meta` fields; the `MCP-Protocol-Version`, `Mcp-Method` and
+  `Mcp-Name` headers checked against the body, with the Base64 form of a
+  header value decoded first; the error codes and HTTP statuses the
+  specification names; `Origin` checked; POST only; no sessions; one JSON
+  object per answer. Standard library only.
+- `internal/daemon/agent_mcp.go`: 14 tools, one for each call of the agent
+  API, at `http://gate.polo.internal/mcp` on each world's own listener. A
+  tool call is handed to the handler of the HTTP call it stands for, so
+  nothing about what a world may do is implemented twice. A refusal comes
+  back as a tool error that carries the agent API's own answer. Input
+  schemas are closed and are generated from the same list the arguments are
+  checked against. Tool calls are limited per world.
+- `scriptedagent mcp`: the scripted agent as an MCP client (`discover`,
+  `tools`, `call`, `flood`).
+- Tests, written first and seen to fail. Seven acceptance tests (`TestS2_...`
+  in `test/acceptance`) run the client inside worlds: discovery and the tool
+  list; each tool against the HTTP call it stands for; a connector call that
+  asks, is approved, is held and is delivered once; quarantine forks and
+  their results; 29 malformed or outdated requests, each with the status and
+  code the specification gives it; 22 names of owner-only actions that are
+  not tools, other worlds' approvals, grants, outbox items and forks, and
+  hostile arguments; the rate limit, per world. Unit tests for the protocol
+  package. Each check was then broken on purpose, one at a time (27
+  variants): every one made a test fail. One gap was found that way, a limit
+  shared between worlds would have gone unnoticed, and the test was
+  tightened.
+- `make check` runs these tests with the rest. They are not one of the
+  sixteen acceptance criteria and have no line of their own in the summary;
+  a failure fails the run.
+
+**Cut, and why.**
+
+- Tools only. No resources, prompts or subscriptions: the agent API has
+  nothing that would be one.
+- One generic `connector_call` tool, not a tool per connector action. A tool
+  per action would need input schemas that connector manifests do not carry.
+- No streaming and no earlier protocol revisions. A client that sends the
+  old `initialize` handshake gets an error that names the revision to speak.
+- No authorization framework: a world is known from the listener its request
+  arrives on, and holds nothing that could be presented as a credential.
+- The `next` hints inside answers still name HTTP calls of the agent API.
+  Each tool's description names the call it is, and the server's instructions
+  say so; the hints were not rewritten per transport, so that an answer is
+  the same bytes whichever way it is asked for.
+- Tested with the scripted agent's own client only, written from the same
+  reading of the specification as the server. No third-party MCP client or
+  SDK was run against it: none is on the build machine and installing one
+  was outside what this slice may download.
 
 ## Acceptance criteria
 
@@ -484,7 +547,8 @@ One entry for each subagent or workflow stage that was started, with the
 task, the model asked for, and why. Two subagents were started in the whole
 run and no workflow. Neither model was fixed by configuration or replaced.
 The main session, on its own (the strongest) model, wrote everything else
-itself, including all code on a trust boundary.
+itself, including all code on a trust boundary. For S2 the answer is none:
+no subagent was started for it.
 
 - **M1, fake services.** Task: build `fakemail`, `fakeweb` and their shared
   request-log package (`cmd/fakemail`, `cmd/fakeweb`, `internal/fakesvc`) with

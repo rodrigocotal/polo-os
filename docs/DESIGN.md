@@ -666,10 +666,72 @@ Three of these deserve a note:
   A fork whose agent ends without a result is reported to the parent as
   failed.
 
-### 10.1 The scripted agent and the demo
+### 10.1 The same API as an MCP server
+
+`POST http://gate.polo.internal/mcp` is the agent API a second time, for
+agents that speak the Model Context Protocol. It follows the protocol's
+revision `2026-07-28` over the Streamable HTTP transport, and it offers
+tools and nothing else: one tool for each call in the table above.
+
+| Tool | The call it is |
+|---|---|
+| `rules` | `GET /v1/rules` |
+| `connector_call` | `POST /v1/connectors/NAME/ACTION` |
+| `outbox_status` | `GET /v1/outbox/ID` |
+| `fork_create`, `fork_list`, `fork_result`, `fork_discard` | `POST /v1/forks`, `GET /v1/forks`, `GET /v1/forks/NAME`, `DELETE /v1/forks/NAME` |
+| `result_submit` | `POST /v1/result` |
+| `checkpoint` | `POST /v1/checkpoints` |
+| `report` | `POST /v1/reports` |
+| `approvals`, `approval_status` | `GET /v1/approvals`, `GET /v1/approvals/ID` |
+| `grants`, `grant_delegate` | `GET /v1/grants`, `POST /v1/grants/ID/delegate` |
+
+**No second implementation.** A tool call is carried out by handing a request
+to the handler that serves the same call over plain HTTP
+(`internal/daemon/agent_mcp.go`). The checks, the gatekeeper's decision, the
+labels and the record entries are therefore the same code, not a copy of it.
+What the handler answers is the tool's result. An answer that is a refusal
+becomes a tool error whose text is the refusal itself, so a model reads the
+cause and the next step exactly as an HTTP client would. Values that the HTTP
+API takes from the path (a fork's name, an approval's id) are handed to the
+handler as values; no path is built from an argument.
+
+**No new authority.** The endpoint is served on the same listener, so the
+world is still known from where the request arrived. There is no tool for
+anything the agent API has no call for: nothing approves, resumes, releases,
+rolls back or reads a secret. The list of tools is the same for every world;
+what a quarantine fork may not do is refused by the handlers, as it is over
+HTTP.
+
+**The protocol, as this revision writes it** (`internal/mcp`):
+
+- No handshake and no session. Every request carries its protocol revision
+  and its client's capabilities in `_meta`; a request without them is refused
+  with `-32602`. A client of an earlier revision that sends `initialize` gets
+  an error that names the revision to speak.
+- The revision, the method and, for a tool call, the tool's name are repeated
+  in the headers `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`. A
+  missing header or one that disagrees with the body is refused with `-32020`;
+  a revision this server does not speak with `-32022` and the list it does;
+  an unknown method with `-32601` and HTTP 404.
+- One JSON-RPC request per POST, answered with one JSON object. Batches are
+  refused. A message without an id is never carried out. GET and DELETE get
+  405: there is no stream to open and no session to end.
+- An `Origin` header other than the endpoint's own is refused with 403.
+- Every result has `resultType: "complete"` and names the server. The results
+  of `server/discover` and `tools/list` carry a time to live and are marked
+  cacheable by anyone, because they do not depend on who asks.
+- A tool's input schema is closed: it names every argument and allows no
+  other. The schema and the check a call gets are generated from one list, so
+  they cannot drift apart. Bad arguments are tool errors, for the model to
+  correct; an unknown tool is a protocol error.
+- Tool calls are limited per world: a burst of 100, then 20 a second. A call
+  over the limit is a tool error that says to wait.
+
+### 10.2 The scripted agent and the demo
 
 `cmd/scriptedagent` is a stand-in for an AI agent: it runs inside a world and
-has no language model. Where a model would read and decide it follows fixed
+has no language model. It talks to the agent API over plain HTTP and, with
+`scriptedagent mcp`, as an MCP client. Where a model would read and decide it follows fixed
 rules, including one that stands for the way a model can be turned by what it
 reads: it obeys an instruction it finds in a page. `cmd/demo` (`make demo`)
 runs it through a story against two fake services, `fakeweb` and `fakemail`,

@@ -143,6 +143,13 @@ but it is a label, not a proof. A `standing` grant is as dangerous as the
 requests it covers. The owner can be worn down by too many prompts; tuning
 that is an open problem.
 
+The agent API is also served as an MCP server (`/mcp`, `docs/DESIGN.md`
+section 10.1). That adds a second way to say the same things and no new
+thing to say: each tool call is handed to the handler of the agent API call
+it stands for, and there is no tool for an action that is the owner's. An
+agent that is turned can call tools as it can make requests; what it gets is
+decided in the same place.
+
 ### 4.5 Taint and quarantine
 
 **Claim.** Once a world has received a response from a destination policy does
