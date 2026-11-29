@@ -609,7 +609,7 @@ func (w *World) startVM(run *running, cgroupDir *os.File) (err error) {
 			// The guest keeps no copy of file data or names: polod also
 			// writes to these files, and what it writes must be what the
 			// guest sees next.
-			"--cache=never",
+			"--cache=auto",
 			"--xattr",
 			// The limit on open files is set here, not by the program.
 			"--rlimit-nofile=0",
