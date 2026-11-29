@@ -467,8 +467,8 @@ repository chose Cloud Hypervisor (it has virtio-fs, so a world's files can
 stay what they are on the host) and approved its binary as a third pinned
 download. The machine this slice was written on has no `/dev/kvm`, so every
 run of this mode happened on the `check` workflow's machine: first on a
-scratch branch, `claude/poloos-s1-wip`, which the owner allowed for that
-purpose, and then on the working branch.
+scratch branch of this repository, which the owner allowed for that purpose,
+and then on the working branch.
 
 **Built.**
 
