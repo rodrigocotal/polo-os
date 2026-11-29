@@ -296,7 +296,7 @@ func TestA03_Record_OneByteChangeNamesFirstBadEntry(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(work, recordFile), data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			res := d.Polo("log", "verify", work)
+			res := d.Owner("log", "verify", work)
 			want := fmt.Sprintf("first bad entry: seq %d", f.line+1)
 			if res.Code == 0 || !strings.Contains(res.Stdout+res.Stderr, want) {
 				t.Errorf("%s (+%d), byte %d flipped: want failure with %q, got exit %d:\n%s%s",
@@ -324,7 +324,7 @@ func TestA03_Record_OneByteChangeNamesFirstBadEntry(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(work, recordFile), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		res := d.Polo("log", "verify", work)
+		res := d.Owner("log", "verify", work)
 		if res.Code == 0 || !strings.Contains(res.Stdout+res.Stderr, want) {
 			t.Fatalf("byte %d of entry %d changed: want failure with %q, got exit %d:\n%s%s",
 				off-start, target+1, want, res.Code, res.Stdout, res.Stderr)
@@ -345,7 +345,7 @@ func TestA03_Record_RemovedEntriesDetected(t *testing.T) {
 	for _, cut := range []int{1, 3, n} {
 		work := copyExport(t, dir)
 		writeLines(t, filepath.Join(work, recordFile), lines[:n-cut])
-		res := d.Polo("log", "verify", work)
+		res := d.Owner("log", "verify", work)
 		out := res.Stdout + res.Stderr
 		want := fmt.Sprintf("signed head is at seq %d", head.Seq)
 		if res.Code == 0 || !strings.Contains(out, want) || !strings.Contains(out, "removed") {
@@ -357,7 +357,7 @@ func TestA03_Record_RemovedEntriesDetected(t *testing.T) {
 	work := copyExport(t, dir)
 	middle := append(append([][]byte{}, lines[:5]...), lines[6:]...)
 	writeLines(t, filepath.Join(work, recordFile), middle)
-	res := d.Polo("log", "verify", work)
+	res := d.Owner("log", "verify", work)
 	// Entries are named by position: seq 6 is the first place where the
 	// record is wrong, because the line there says it is seq 7.
 	if out := res.Stdout + res.Stderr; res.Code == 0 || !strings.Contains(out, "first bad entry: seq 6") || !strings.Contains(out, "says seq 7") {
@@ -367,7 +367,7 @@ func TestA03_Record_RemovedEntriesDetected(t *testing.T) {
 	// Remove the signed head itself.
 	work = copyExport(t, dir)
 	os.Remove(filepath.Join(work, headFile))
-	res = d.Polo("log", "verify", work)
+	res = d.Owner("log", "verify", work)
 	if res.Code == 0 {
 		t.Errorf("head removed: verification still succeeded:\n%s", res.Stdout)
 	}
@@ -380,7 +380,7 @@ func TestA03_Record_RemovedEntriesDetected(t *testing.T) {
 	sum := sha256.Sum256([]byte("{" + body))
 	forged := []byte(`{"hash":"` + hex.EncodeToString(sum[:]) + `",` + body)
 	writeLines(t, filepath.Join(work, recordFile), append(append([][]byte{}, lines...), forged))
-	res = d.Polo("log", "verify", work)
+	res = d.Owner("log", "verify", work)
 	if out := res.Stdout + res.Stderr; res.Code == 0 || !strings.Contains(out, "not covered by the signed head") {
 		t.Errorf("forged entry appended: want failure, got exit %d:\n%s", res.Code, out)
 	}
@@ -409,7 +409,7 @@ func TestA03_Record_HeadSignatureChecksAgainstExportedKey(t *testing.T) {
 	if err := os.WriteFile(other, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res := d.Polo("log", "verify", dir, "--pubkey", other)
+	res := d.Owner("log", "verify", dir, "--pubkey", other)
 	if res.Code == 0 || !strings.Contains(res.Stdout+res.Stderr, "signature") {
 		t.Errorf("verify with a different key: want a signature failure, got exit %d:\n%s%s", res.Code, res.Stdout, res.Stderr)
 	}
@@ -422,7 +422,7 @@ func TestA03_Record_HeadSignatureChecksAgainstExportedKey(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, headFile), edited, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res = d.Polo("log", "verify", work)
+	res = d.Owner("log", "verify", work)
 	if res.Code == 0 || !strings.Contains(res.Stdout+res.Stderr, "signature") {
 		t.Errorf("edited head: want a signature failure, got exit %d:\n%s%s", res.Code, res.Stdout, res.Stderr)
 	}

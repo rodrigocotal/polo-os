@@ -69,7 +69,7 @@ func startDaemon(t *testing.T, env ...string) *testbed.Daemon {
 // polo runs an owner command that must succeed and returns its output.
 func polo(t *testing.T, d *testbed.Daemon, args ...string) string {
 	t.Helper()
-	res := d.Polo(args...)
+	res := d.Owner(args...)
 	if res.Code != 0 {
 		t.Fatalf("%s", res)
 	}

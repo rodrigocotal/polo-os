@@ -114,7 +114,7 @@ func (d *Daemon) Start() error {
 			return fmt.Errorf("polod exited during start; log:\n%s", d.Log())
 		default:
 		}
-		if res := d.Polo("status"); res.Code == 0 {
+		if res := d.Owner("status"); res.Code == 0 {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -200,13 +200,13 @@ func (r Result) String() string {
 	return fmt.Sprintf("polo %s -> exit %d\nstdout:\n%s\nstderr:\n%s", strings.Join(r.Args, " "), r.Code, r.Stdout, r.Stderr)
 }
 
-// Polo runs the owner's tool against this daemon.
-func (d *Daemon) Polo(args ...string) Result {
-	return d.PoloInput("", args...)
+// Owner runs the owner's tool against this daemon.
+func (d *Daemon) Owner(args ...string) Result {
+	return d.OwnerInput("", args...)
 }
 
-// PoloInput runs the owner's tool with the given standard input.
-func (d *Daemon) PoloInput(stdin string, args ...string) Result {
+// OwnerInput runs the owner's tool with the given standard input.
+func (d *Daemon) OwnerInput(stdin string, args ...string) Result {
 	cmd := exec.Command(d.Bed.Bin("polo"), args...)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
