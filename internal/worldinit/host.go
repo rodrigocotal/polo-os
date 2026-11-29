@@ -277,15 +277,18 @@ func vmmSetup(cfg HostConfig) error {
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("make mounts private: %w", err)
 	}
-	// This needs the host's /proc, so it comes before the host's files go.
-	if err := forbidNamespaces(); err != nil {
-		return err
-	}
 	// The directory becomes the root, the same way a namespace world's
 	// root does: a copy of the mount, attached over the original, entered
 	// through its descriptor, and then the host's tree is dropped.
 	tree, err := cloneTree(jailFD)
 	if err != nil {
+		return err
+	}
+	// No namespaces below this one. This needs the host's /proc, so it
+	// comes before the host's files go; and it comes after the copy above,
+	// because a copy of a mount counts as a mount namespace until it is
+	// attached.
+	if err := forbidNamespaces(); err != nil {
 		return err
 	}
 	if _, _, errno := syscall.Syscall6(sysMoveMount, uintptr(tree), uintptr(unsafe.Pointer(&emptyPath[0])),
