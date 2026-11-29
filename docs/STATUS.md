@@ -508,9 +508,23 @@ and then on the working branch.
   their own, that neither can name a host file or `polod`'s state, that
   neither has a network, and that the guest's only route is its link to the
   gate.
-- `make check` fetches the pinned files on a machine with `/dev/kvm` and
-  nowhere else. `make demo ISOLATION=microvm` runs the demo in this mode.
-  The `check` workflow installs `virtiofsd`.
+- A world is the same world in both modes, and a test says so: one made in
+  namespace mode is started by a `polod` in microVM mode with every file,
+  owner, mode and link as before and the same tree hash, is changed there as
+  root and as another user, is rolled back there to a checkpoint made in
+  namespace mode, and is started in namespace mode again.
+- What a world's host processes print, the guest's console included, is kept
+  as a bounded tail for when a start fails, and is read at `polod`'s own
+  pace: a guest that floods its console waits, and costs `polod` nothing.
+- Unit tests for the parts that need no VM: the frame format and its bounds,
+  the host side of a vsock connection against a stand-in hypervisor socket,
+  the capability sets, the initramfs builder, the pin checks, the tail
+  buffer. The file server's sandbox was also tried by hand on the build
+  machine, where `virtiofsd` runs but no VM does.
+- `make check` fetches the pinned files on an amd64 machine with `/dev/kvm`
+  and nowhere else. `make demo ISOLATION=microvm` runs the demo in this
+  mode, and the `check` workflow does that after `make check`. The workflow
+  installs `virtiofsd`.
 
 **Cut, and why.**
 

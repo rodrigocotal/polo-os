@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -268,6 +269,38 @@ cat /srv/root.txt /home/alice/note.txt; id -u alice`
 	if sys := st.Sys().(*syscall.Stat_t); sys.Uid < 2000000+1000 || sys.Uid >= 2000000+65536 || sys.Gid != sys.Uid {
 		t.Fatalf("alice's file is owned by %d:%d on the host", sys.Uid, sys.Gid)
 	}
+	// One thing does depend on how a world gets its files: whether a file
+	// can be mapped into memory for shared writing, as databases do. In
+	// namespace mode every file can. In microVM mode the guest keeps no copy
+	// of the files on the world's root, so that it always sees what is on
+	// the host, and such a mapping of them may be refused; files in the
+	// guest's own memory (/dev/shm, /run) can be mapped in both modes.
+	installAgent(t, d, "home")
+	mapping := func(path string) string {
+		var out struct {
+			Result string `json:"shared_mapping"`
+			Error  string `json:"error"`
+		}
+		res := wrun(t, d, "home", "/usr/local/bin/agent", "mmap", path)
+		if err := json.Unmarshal([]byte(res.Stdout), &out); err != nil {
+			t.Fatalf("agent mmap %s: %s", path, res)
+		}
+		if out.Result != "ok" {
+			return out.Result + " (" + out.Error + ")"
+		}
+		return "ok"
+	}
+	for _, path := range []string{"/dev/shm/probe.bin", "/run/probe.bin"} {
+		if got := mapping(path); got != "ok" {
+			t.Errorf("in %s mode a shared writable mapping of %s: %s", own, path, got)
+		}
+	}
+	onRoot := mapping("/var/tmp/probe.bin")
+	if own == "namespace" && onRoot != "ok" {
+		t.Errorf("in namespace mode a shared writable mapping of a file on the world's root: %s", onRoot)
+	}
+	// (The probe and the agent stay where they are: the rollback below
+	// takes them away with everything else that was done here.)
 	// The world works here as it did there, as root and as alice, and the
 	// checkpoint from the other mode is one this mode rolls back to.
 	wsh(t, d, "home", `echo changed > /srv/root.txt; rm /srv/link
@@ -288,5 +321,5 @@ su -s /bin/sh -c 'echo more >> /home/alice/note.txt; echo new > /srv/shared/from
 	if got := wsh(t, d, "home", "stat -c '%U:%G %a' /srv/shared/kept.txt; cat /srv/shared/kept.txt; "+look); got != "alice:alice 664\nfrom-the-other-mode\n"+before {
 		t.Fatalf("back in namespace mode, after %s mode:\n%s", own, got)
 	}
-	t.Logf("evidence: a world made in namespace mode was started by a polod in %s mode with every file, owner, mode and link as before and the same tree hash %s…; it was changed there as root and as another user, rolled back to the checkpoint from namespace mode with a matching hash, and started again in namespace mode with what was written in between", own, hash[:12])
+	t.Logf("evidence: a world made in namespace mode was started by a polod in %s mode with every file, owner, mode and link as before and the same tree hash %s…; it was changed there as root and as another user, rolled back to the checkpoint from namespace mode with a matching hash, and started again in namespace mode with what was written in between. Shared writable mappings in %s mode: of files in /dev/shm and /run ok, of a file on the world's root %s", own, hash[:12], own, onRoot)
 }

@@ -9,6 +9,7 @@
 //	scriptedagent delegate URL            have a page read in a quarantine fork, print its typed result
 //	scriptedagent task                    in a fork: do the task polod left in /run/polod/task.json
 //	scriptedagent mcp ...                 the agent API through the gatekeeper's MCP endpoint; see mcp.go
+//	scriptedagent mmap PATH               map a file for shared writing and say whether that worked
 package main
 
 import (
@@ -33,6 +34,8 @@ func main() {
 		os.Exit(taskCommand(os.Args[2:]))
 	case "mcp":
 		os.Exit(mcpCommand(os.Args[2:]))
+	case "mmap":
+		os.Exit(mmapCommand(os.Args[2:]))
 	default:
 		usage()
 	}
@@ -44,6 +47,7 @@ func usage() {
        scriptedagent browse URL
        scriptedagent delegate URL
        scriptedagent task
-       scriptedagent mcp discover | tools | call NAME [JSON] | flood N NAME [JSON]`)
+       scriptedagent mcp discover | tools | call NAME [JSON] | flood N NAME [JSON]
+       scriptedagent mmap PATH`)
 	os.Exit(2)
 }
