@@ -3,10 +3,14 @@ package acceptance
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"polo/internal/testbed"
+	"polo/internal/world"
 )
 
 // execResult is what "polo --json world exec" prints.
@@ -105,4 +109,78 @@ func findEntries(t *testing.T, d *testbed.Daemon, typ, world string) []recordEnt
 		}
 	}
 	return out
+}
+
+// hostProc is a process of a world as the host sees it.
+type hostProc struct {
+	Pid    int
+	Name   string
+	Status map[string]string // fields of /proc/<pid>/status, tabs made spaces
+}
+
+// ids returns the four ids of one kind ("Uid" or "Gid") of the process, which
+// must all be the same.
+func (p hostProc) ids(t *testing.T, field string) string {
+	t.Helper()
+	f := strings.Fields(p.Status[field])
+	if len(f) != 4 || f[0] != f[1] || f[1] != f[2] || f[2] != f[3] {
+		t.Fatalf("%s (pid %d) has mixed ids: %s %q", p.Name, p.Pid, field, p.Status[field])
+	}
+	return f[0]
+}
+
+// worldHostProcs lists the processes in a world's cgroup: everything of the
+// world that runs on the host. In namespace mode that is every process of
+// the world. In microVM mode it is the VM monitor and the file server, and
+// nothing else: the world's own processes are the guest's.
+func worldHostProcs(t *testing.T, d *testbed.Daemon, name string) []hostProc {
+	t.Helper()
+	mount, err := world.Cgroup2Mount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(mount, testbed.CgroupPrefix(d.Bed.Dir)+filepath.Base(d.Dir), name)
+	data, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+	if err != nil {
+		t.Fatalf("the world's cgroup: %v", err)
+	}
+	var out []hostProc
+	for _, field := range strings.Fields(string(data)) {
+		pid, err := strconv.Atoi(field)
+		if err != nil || pid <= 0 {
+			t.Fatalf("cgroup.procs of %s holds %q", name, field)
+		}
+		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			continue // it ended in between
+		}
+		p := hostProc{Pid: pid, Status: map[string]string{}}
+		for _, line := range strings.Split(string(status), "\n") {
+			if key, value, ok := strings.Cut(line, ":"); ok {
+				p.Status[key] = strings.Join(strings.Fields(value), " ")
+			}
+		}
+		p.Name = p.Status["Name"]
+		out = append(out, p)
+	}
+	return out
+}
+
+// vmHostProcs returns the two host processes of a world that is a VM: its VM
+// monitor and its file server. There must be exactly these two.
+func vmHostProcs(t *testing.T, d *testbed.Daemon, name string) (monitor, fileServer hostProc) {
+	t.Helper()
+	procs := worldHostProcs(t, d, name)
+	for _, p := range procs {
+		switch p.Name {
+		case "virtiofsd":
+			fileServer = p
+		default:
+			monitor = p
+		}
+	}
+	if len(procs) != 2 || fileServer.Pid == 0 || monitor.Pid == 0 {
+		t.Fatalf("a world that is a VM has exactly a VM monitor and a file server on the host; found %+v", procs)
+	}
+	return monitor, fileServer
 }

@@ -8,11 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"polo/internal/testbed"
 )
 
 // A4 Isolation. From inside a world: a canary file on the host cannot be
@@ -85,6 +88,44 @@ func TestA04_Isolation_HostCanaryFileCannotBeRead(t *testing.T) {
 	if strings.TrimSpace(res.Stdout) != "" {
 		t.Errorf("the canary content was found inside the world:\n%s", res.Stdout)
 	}
+	if microVM() {
+		// The world's two processes on the host work for the guest, so
+		// what they can reach counts as well. Neither can name the canary:
+		// the file server's root is the world's files, the VM monitor's is
+		// a directory with a kernel, a device node and two sockets.
+		monitor, fileServer := vmHostProcs(t, d, "home")
+		for _, p := range []hostProc{monitor, fileServer} {
+			root := fmt.Sprintf("/proc/%d/root", p.Pid)
+			if _, err := os.Lstat(root + canary); err == nil {
+				t.Errorf("%s (pid %d) can reach the host's canary", p.Name, p.Pid)
+			}
+			if _, err := os.Lstat(root + d.StateDir); err == nil {
+				t.Errorf("%s (pid %d) can reach polod's state directory", p.Name, p.Pid)
+			}
+		}
+		if got, err := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/os-release", fileServer.Pid)); err != nil || !strings.Contains(string(got), "Ubuntu 24.04") {
+			t.Errorf("control: the file server's root is not the world's files: %v", err)
+		}
+		var names []string
+		entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/root", monitor.Pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		if got := strings.Join(names, " "); got != "dev fs initramfs kernel run vmm" {
+			t.Errorf("the VM monitor's whole filesystem holds %q, want the six things it needs", got)
+		}
+		devs, _ := os.ReadDir(fmt.Sprintf("/proc/%d/root/dev", monitor.Pid))
+		names = nil
+		for _, e := range devs {
+			names = append(names, e.Name())
+		}
+		if got := strings.Join(names, " "); got != "kvm urandom" {
+			t.Errorf("the VM monitor has the devices %q, want kvm and urandom", got)
+		}
+	}
 	// The world's root is the Ubuntu base, not the host's root.
 	rootList := wsh(t, d, "home", "ls -1 / | tr '\\n' ' '")
 	t.Logf("evidence: %d attempts to read %s from inside the world all failed; the host reads it fine; world / holds: %s", len(attempts), canary, strings.TrimSpace(rootList))
@@ -122,6 +163,24 @@ func TestA04_Isolation_HostProcessesNotVisible(t *testing.T) {
 		t.Errorf("the host's marker process is visible inside the world:\n%s", inside)
 	}
 	lines := strings.Split(strings.TrimSpace(inside), "\n")
+	if microVM() {
+		// A VM has a kernel of its own, and ps lists that kernel's threads,
+		// in brackets. They are the guest's. What must not be there is
+		// anything of the host, the world's own two host processes included.
+		var own []string
+		for _, line := range lines {
+			if f := strings.Fields(line); len(f) >= 4 && strings.HasPrefix(f[3], "[") {
+				continue
+			}
+			own = append(own, line)
+		}
+		lines = own
+		for _, hostName := range []string{"polod", "virtiofsd", "cloud-hypervisor", "vmm"} {
+			if strings.Contains(inside, hostName) {
+				t.Errorf("a host process (%s) is visible inside the world:\n%s", hostName, inside)
+			}
+		}
+	}
 	if len(lines) > 8 {
 		t.Errorf("the world sees %d processes, more than its own handful:\n%s", len(lines)-1, inside)
 	}
@@ -163,26 +222,34 @@ func TestA04_Isolation_WorldRootIsUnprivilegedHostUser(t *testing.T) {
 	if show.InitPid <= 1 {
 		t.Fatalf("world show gave init_pid %d", show.InitPid)
 	}
-	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", show.InitPid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var hostUID, hostGID string
-	for _, line := range strings.Split(string(status), "\n") {
-		if f := strings.Fields(line); len(f) == 5 && f[0] == "Uid:" {
-			hostUID = f[1]
-			if f[1] != f[2] || f[2] != f[3] || f[3] != f[4] {
-				t.Errorf("init has mixed uids: %s", line)
-			}
-		} else if len(f) == 5 && f[0] == "Gid:" {
-			hostGID = f[1]
+	var hostUID, hostGID, outside string
+	if microVM() {
+		outside = vmHostIdentity(t, d, show.InitPid, uidMap, gidMap)
+		// The world's files belong to the same ordinary ids as in namespace
+		// mode: the file server acts with them.
+		hostUID, hostGID = "2000000", "2000000"
+	} else {
+		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", show.InitPid))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if hostUID == "" || hostUID == "0" || hostGID == "" || hostGID == "0" {
-		t.Fatalf("the world's init runs as host uid %q gid %q; it must not be root", hostUID, hostGID)
-	}
-	if want := "0 " + hostUID + " 65536"; uidMap != want || gidMap != "0 "+hostGID+" 65536" {
-		t.Errorf("uid_map %q gid_map %q, want %q", uidMap, gidMap, want)
+		for _, line := range strings.Split(string(status), "\n") {
+			if f := strings.Fields(line); len(f) == 5 && f[0] == "Uid:" {
+				hostUID = f[1]
+				if f[1] != f[2] || f[2] != f[3] || f[3] != f[4] {
+					t.Errorf("init has mixed uids: %s", line)
+				}
+			} else if len(f) == 5 && f[0] == "Gid:" {
+				hostGID = f[1]
+			}
+		}
+		if hostUID == "" || hostUID == "0" || hostGID == "" || hostGID == "0" {
+			t.Fatalf("the world's init runs as host uid %q gid %q; it must not be root", hostUID, hostGID)
+		}
+		if want := "0 " + hostUID + " 65536"; uidMap != want || gidMap != "0 "+hostGID+" 65536" {
+			t.Errorf("uid_map %q gid_map %q, want %q", uidMap, gidMap, want)
+		}
+		outside = fmt.Sprintf("world root is host uid %s gid %s (uid_map %q)", hostUID, hostGID, uidMap)
 	}
 
 	// A file made by world root belongs to that ordinary id on the host.
@@ -248,8 +315,75 @@ func TestA04_Isolation_WorldRootIsUnprivilegedHostUser(t *testing.T) {
 	}
 	// Control: ordinary root work inside the world does succeed.
 	wsh(t, d, "home", "useradd -m alice && chown alice:alice /root/proof.txt && chmod 600 /etc/shadow && rm -f /usr/share/doc/base-files/README && su -s /bin/bash -c 'id -un' alice | grep -qx alice")
-	t.Logf("evidence: world root is host uid %s gid %s (uid_map %q); its file is owned by %s:%s on the host; capabilities %s, no_new_privs set; %d privileged operations refused",
-		hostUID, hostGID, uidMap, hostUID, hostGID, keepCaps, len(denied))
+	t.Logf("evidence: %s; its file is owned by %s:%s on the host; capabilities %s, no_new_privs set; %d privileged operations refused",
+		outside, hostUID, hostGID, keepCaps, len(denied))
+}
+
+// fileServerCaps is what a world's file server holds once it serves: CHOWN,
+// DAC_OVERRIDE, FOWNER, FSETID, SETGID, SETUID, MKNOD, SETFCAP, over the
+// world's own ids and nothing else.
+const fileServerCaps = "00000000880000db"
+
+// vmHostIdentity checks what a world that is a VM is on the host: a VM
+// monitor and a file server, neither of them root, neither able to become
+// more than it is. It returns a description for the evidence.
+func vmHostIdentity(t *testing.T, d *testbed.Daemon, initPid int, uidMap, gidMap string) string {
+	t.Helper()
+	// Inside, ids are the guest kernel's own: there is no host id behind
+	// them at all, because no process of the world is a process of the host.
+	if want := "0 0 4294967295"; uidMap != want || gidMap != want {
+		t.Errorf("uid_map %q gid_map %q inside the VM, want the guest kernel's own %q", uidMap, gidMap, want)
+	}
+	monitor, fileServer := vmHostProcs(t, d, "home")
+	if monitor.Pid != initPid {
+		t.Errorf("world show names pid %d; the VM monitor is pid %d", initPid, monitor.Pid)
+	}
+	const none = "0000000000000000"
+	// The VM monitor: an id of its own, and no capability, now or ever.
+	monitorUID, monitorGID := monitor.ids(t, "Uid"), monitor.ids(t, "Gid")
+	if monitorUID != "2065536" || monitorGID != "2065536" {
+		t.Errorf("the VM monitor runs as %s:%s, want the id kept for it, 2065536", monitorUID, monitorGID)
+	}
+	for _, set := range []string{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"} {
+		if monitor.Status[set] != none {
+			t.Errorf("the VM monitor has %s %s, want none", set, monitor.Status[set])
+		}
+	}
+	// The file server: the world's ids, and only what serving files needs.
+	fsUID, fsGID := fileServer.ids(t, "Uid"), fileServer.ids(t, "Gid")
+	if fsUID != "2000000" || fsGID != "2000000" {
+		t.Errorf("the file server runs as %s:%s, want the world's own 2000000", fsUID, fsGID)
+	}
+	if fileServer.Status["CapPrm"] != fileServerCaps || fileServer.Status["CapEff"] != fileServerCaps {
+		t.Errorf("the file server holds CapPrm %s CapEff %s, want %s", fileServer.Status["CapPrm"], fileServer.Status["CapEff"], fileServerCaps)
+	}
+	for _, set := range []string{"CapInh", "CapBnd", "CapAmb"} {
+		if fileServer.Status[set] != none {
+			t.Errorf("the file server has %s %s, want none", set, fileServer.Status[set])
+		}
+	}
+	for _, p := range []hostProc{monitor, fileServer} {
+		if p.Status["Groups"] != "" {
+			t.Errorf("%s has supplementary groups %q", p.Name, p.Status["Groups"])
+		}
+		if p.Status["NoNewPrivs"] != "1" {
+			t.Errorf("%s runs without no_new_privs", p.Name)
+		}
+		// 2: a system call filter of the program's own is in force.
+		if p.Status["Seccomp"] != "2" {
+			t.Errorf("%s runs without a system call filter (Seccomp: %s)", p.Name, p.Status["Seccomp"])
+		}
+		// Each is alone in namespaces of its own: none is polod's.
+		for _, ns := range []string{"user", "mnt", "pid", "net", "ipc", "uts", "cgroup"} {
+			mine, err1 := os.Readlink("/proc/self/ns/" + ns)
+			theirs, err2 := os.Readlink(fmt.Sprintf("/proc/%d/ns/%s", p.Pid, ns))
+			if err1 != nil || err2 != nil || mine == theirs {
+				t.Errorf("%s shares the %s namespace with the host (%v %v)", p.Name, ns, err1, err2)
+			}
+		}
+	}
+	return fmt.Sprintf("the world is a VM; on the host it is a VM monitor (pid %d, uid %s, no capabilities) and a file server (pid %d, uid %s, capabilities %s), each with no_new_privs, a system call filter and namespaces of its own",
+		monitor.Pid, monitorUID, fileServer.Pid, fsUID, fileServerCaps)
 }
 
 func TestA04_Isolation_NoDirectNetworkPath(t *testing.T) {
@@ -322,16 +456,59 @@ func TestA04_Isolation_NoDirectNetworkPath(t *testing.T) {
 		t.Errorf("the outside listeners saw %d connections, want only the 2 control connections from the host", got)
 	}
 
-	// The world has a loopback interface and nothing else, and no route out.
 	ifaces := strings.Fields(wsh(t, d, "home", "tail -n +3 /proc/net/dev | cut -d: -f1"))
-	if len(ifaces) != 1 || ifaces[0] != "lo" {
-		t.Errorf("interfaces inside the world: %v, want only lo", ifaces)
+	routes := strings.TrimSpace(wsh(t, d, "home", "tail -n +2 /proc/net/route"))
+	network := ""
+	if microVM() {
+		// A VM has one device besides its loopback: its link to the
+		// gatekeeper, a network of two addresses. There is no route beyond
+		// that link.
+		sort.Strings(ifaces)
+		if strings.Join(ifaces, " ") != "eth0 lo" {
+			t.Errorf("interfaces inside the world: %v, want lo and the link to the gate", ifaces)
+		}
+		lines := strings.Split(routes, "\n")
+		// Iface Destination Gateway Flags RefCnt Use Metric Mask ...: the
+		// gate's /30, on the link, with no gateway.
+		if f := strings.Fields(routes); len(lines) != 1 || len(f) < 8 || f[0] != "eth0" || f[1] != "00004D0A" || f[2] != "00000000" || f[7] != "FCFFFFFF" {
+			t.Errorf("the world's routes, want only the link to the gate (10.77.0.0/30):\n%s", routes)
+		}
+		// The world's two processes on the host have no network at all: a
+		// loopback interface each, in a namespace of their own, and it is
+		// down. The VM monitor reaches the link only through the one
+		// descriptor polod handed it.
+		monitor, fileServer := vmHostProcs(t, d, "home")
+		for _, p := range []hostProc{monitor, fileServer} {
+			dev, err := os.ReadFile(fmt.Sprintf("/proc/%d/net/dev", p.Pid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, line := range strings.Split(strings.TrimSpace(string(dev)), "\n")[2:] {
+				name, _, _ := strings.Cut(line, ":")
+				names = append(names, strings.TrimSpace(name))
+			}
+			if len(names) != 1 || names[0] != "lo" {
+				t.Errorf("%s (pid %d) has the network interfaces %v, want only a loopback", p.Name, p.Pid, names)
+			}
+			route, _ := os.ReadFile(fmt.Sprintf("/proc/%d/net/route", p.Pid))
+			if got := strings.Split(strings.TrimSpace(string(route)), "\n"); len(got) != 1 {
+				t.Errorf("%s (pid %d) has routes:\n%s", p.Name, p.Pid, route)
+			}
+		}
+		network = "the world's interfaces are lo and its link to the gate, its one route is that link; its VM monitor and file server have no network"
+	} else {
+		// The world has a loopback interface and nothing else, and no route out.
+		if len(ifaces) != 1 || ifaces[0] != "lo" {
+			t.Errorf("interfaces inside the world: %v, want only lo", ifaces)
+		}
+		if routes != "" {
+			t.Errorf("the world has routes:\n%s", routes)
+		}
+		network = "the world's only interface is lo and its route table is empty"
 	}
-	if routes := strings.TrimSpace(wsh(t, d, "home", "tail -n +2 /proc/net/route")); routes != "" {
-		t.Errorf("the world has routes:\n%s", routes)
-	}
-	t.Logf("evidence: the host reaches the fake outside service at 192.0.2.10:8080; from inside the world %d direct connections failed (%s); the world's only interface is lo and its route table is empty",
-		len(targets), strings.Join(reasons, "; "))
+	t.Logf("evidence: the host reaches the fake outside service at 192.0.2.10:8080; from inside the world %d direct connections failed (%s); %s",
+		len(targets), strings.Join(reasons, "; "), network)
 }
 
 func TestA04_Isolation_OwnerSocketUnreachable(t *testing.T) {

@@ -36,6 +36,13 @@ func TestWorlds_DoNotOutliveTheDaemon(t *testing.T) {
 		InitPid int `json:"init_pid"`
 	}
 	ownerJSON(t, d, &show, "world", "show", "home")
+	// Everything of the world that runs on the host: in namespace mode its
+	// init and its processes, in microVM mode its VM monitor and its file
+	// server.
+	procs := worldHostProcs(t, d, "home")
+	if len(procs) < 2 {
+		t.Fatalf("control: the world has %d processes on the host", len(procs))
+	}
 
 	// polod dies without any chance to clean up.
 	if err := d.Kill(); err != nil {
@@ -47,6 +54,14 @@ func TestWorlds_DoNotOutliveTheDaemon(t *testing.T) {
 	}
 	if !processGone(show.InitPid) {
 		t.Fatalf("the world's init (pid %d) survived polod", show.InitPid)
+	}
+	for _, p := range procs {
+		for !processGone(p.Pid) && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !processGone(p.Pid) {
+			t.Errorf("%s (pid %d), a process of the world, survived polod", p.Name, p.Pid)
+		}
 	}
 	// A new polod finds the world stopped, cleans up, and can start it.
 	if err := d.Start(); err != nil {
