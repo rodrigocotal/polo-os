@@ -49,6 +49,11 @@ type HostConfig struct {
 	// The file server's launcher adds the directory to share itself.
 	Program string   `json:"program"`
 	Args    []string `json:"args"`
+	// Files are host paths of files the file server's program needs to
+	// start: the program itself and, unless it is one static file, its
+	// loader and libraries. Env is the environment it is started with.
+	Files []string `json:"files,omitempty"`
+	Env   []string `json:"env,omitempty"`
 }
 
 // fsMountPoints are where the file server's launcher may attach the world's

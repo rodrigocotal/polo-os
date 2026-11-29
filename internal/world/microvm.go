@@ -233,24 +233,29 @@ func bindReadOnly(src, dst string, executable bool) error {
 	return nil
 }
 
+// kvmDevice returns the device number of the host's /dev/kvm.
+func kvmDevice() (uint64, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat("/dev/kvm", &st); err != nil {
+		return 0, fmt.Errorf("/dev/kvm: %w", err)
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFCHR {
+		return 0, errors.New("/dev/kvm is not a character device")
+	}
+	return st.Rdev, nil
+}
+
 // buildJail makes the VM monitor's whole filesystem: a small file system of
 // its own that holds the program, the kernel and initramfs to boot, the
 // device node for KVM, a source of randomness, and two directories for the
 // two sockets. It returns a descriptor of the directory for the monitor's
 // own socket and the listening socket of the file server.
-func (w *World) buildJail() (runDir, fsListener *os.File, err error) {
+func (w *World) buildJail(kvm uint64) (runDir, fsListener *os.File, err error) {
 	vm := w.m.opts.VM
 	dir := w.vmDir()
 	unmountTree(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, err
-	}
-	var kvm syscall.Stat_t
-	if err := syscall.Stat("/dev/kvm", &kvm); err != nil {
-		return nil, nil, fmt.Errorf("/dev/kvm: %w", err)
-	}
-	if kvm.Mode&syscall.S_IFMT != syscall.S_IFCHR {
-		return nil, nil, errors.New("/dev/kvm is not a character device")
 	}
 	// Device nodes work on this file system, and nothing on it can be
 	// executed or be set-id. The monitor's program is a separate, read-only
@@ -296,7 +301,7 @@ func (w *World) buildJail() (runDir, fsListener *os.File, err error) {
 	}
 	// The one thing that makes this process a VM monitor: KVM, for this id
 	// and no other.
-	if err := mknod("dev/kvm", kvm.Rdev, 0o600, VMMID); err != nil {
+	if err := mknod("dev/kvm", kvm, 0o600, VMMID); err != nil {
 		return nil, nil, err
 	}
 	if err := mknod("dev/urandom", 1<<8|9, 0o444, 0); err != nil {
@@ -552,8 +557,12 @@ func (w *World) startVM(run *running, cgroupDir *os.File) (err error) {
 			close(run.done)
 		}
 	}()
+	kvm, err := kvmDevice()
+	if err != nil {
+		return err
+	}
 	var fsListener *os.File
-	if v.runDir, fsListener, err = w.buildJail(); err != nil {
+	if v.runDir, fsListener, err = w.buildJail(kvm); err != nil {
 		return err
 	}
 	defer fsListener.Close()

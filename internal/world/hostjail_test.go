@@ -1,0 +1,439 @@
+package world
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"polo/internal/worldinit"
+)
+
+// A world that is a VM has two processes on the host, and both do what the
+// guest tells them. These tests put a program in the place of each that
+// behaves as if the guest had taken it over (cmd/breakout): it is started
+// by the real launcher, with the real namespaces and ids, and then tries to
+// leave what it was given. It has no system call filter, so it can try more
+// than the real programs could.
+//
+// They need root, as polod does, and no KVM: no VM is started.
+
+// breakoutReport is the report of cmd/breakout.
+type breakoutReport struct {
+	SharedDir  string                  `json:"shared_dir"`
+	StartErr   string                  `json:"start_err"`
+	Ways       map[string]*breakoutWay `json:"ways"`
+	Status     map[string]string       `json:"status"`
+	UIDMap     string                  `json:"uid_map"`
+	Pids       []string                `json:"pids"`
+	FDs        map[string]string       `json:"fds"`
+	Namespaces map[string]string       `json:"namespaces"`
+	MountErr   string                  `json:"mount_err"`
+	UnmountErr string                  `json:"unmount_err"`
+	Interfaces []string                `json:"interfaces"`
+}
+
+type breakoutWay struct {
+	Err       string   `json:"err"`
+	Root      []string `json:"root"`
+	Tree      []string `json:"tree"`
+	Canary    string   `json:"canary"`
+	CanaryErr string   `json:"canary_err"`
+	Wrote     bool     `json:"wrote"`
+	WroteErr  string   `json:"wrote_err"`
+}
+
+// hostFixture is a piece of "host" for one test: a canary that anyone on
+// the host may read, a directory anyone may write to, and polod's state
+// directory, which only root may enter.
+type hostFixture struct {
+	dir      string // everything is below this; anyone may enter it
+	polod    string
+	breakout string
+	canary   string // the file
+	content  string // what it holds
+	writable string
+	state    string
+	cgroup   string
+	cgroupFD *os.File
+}
+
+func newHostFixture(t *testing.T) *hostFixture {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("needs root: it starts processes in namespaces of their own, as polod does (make check runs it)")
+	}
+	dir, err := os.MkdirTemp("", "polo-hostjail-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	fx := &hostFixture{
+		dir:      dir,
+		polod:    filepath.Join(dir, "bin", "polod"),
+		breakout: filepath.Join(dir, "bin", "breakout"),
+		canary:   filepath.Join(dir, "canary"),
+		writable: filepath.Join(dir, "writable"),
+		state:    filepath.Join(dir, "state"),
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Chmod(dir, 0o755))
+	must(os.Mkdir(filepath.Dir(fx.polod), 0o755))
+	// Static binaries, as "make build" makes them.
+	for out, pkg := range map[string]string{fx.polod: "polo/cmd/polod", fx.breakout: "polo/cmd/breakout"} {
+		build := exec.Command("go", "build", "-o", out, pkg)
+		build.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if msg, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v\n%s", pkg, err, msg)
+		}
+	}
+	random := make([]byte, 16)
+	rand.Read(random)
+	fx.content = "host-canary-" + hex.EncodeToString(random)
+	must(os.WriteFile(fx.canary, []byte(fx.content), 0o644))
+	must(os.Chmod(fx.canary, 0o644))
+	must(os.Mkdir(fx.writable, 0o777))
+	must(os.Chmod(fx.writable, 0o777))
+	must(os.MkdirAll(filepath.Join(fx.state, "worlds"), 0o700))
+	must(os.Chmod(fx.state, 0o700))
+
+	mount, err := Cgroup2Mount()
+	must(err)
+	fx.cgroup = filepath.Join(mount, "polo-hostjail-"+filepath.Base(dir))
+	must(os.Mkdir(fx.cgroup, 0o755))
+	t.Cleanup(func() {
+		killCgroup(fx.cgroup)
+		for i := 0; i < 100; i++ {
+			if removeCgroup(fx.cgroup); !exists(fx.cgroup) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	fx.cgroupFD, err = os.Open(fx.cgroup)
+	must(err)
+	t.Cleanup(func() { fx.cgroupFD.Close() })
+	return fx
+}
+
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// world returns a World of a manager that knows only what the launchers
+// need.
+func (fx *hostFixture) world(vm *MicroVM) *World {
+	m := &Manager{opts: Options{Exe: fx.polod, Dir: filepath.Join(fx.state, "worlds"), VM: vm}}
+	return &World{m: m, meta: Meta{Name: "w"}}
+}
+
+// report waits for the report of the stand-in and returns it.
+func (fx *hostFixture) report(t *testing.T, p *hostProc, out *tailBuffer) breakoutReport {
+	t.Helper()
+	const marker = "BREAKOUT-REPORT "
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		data := out.bytes()
+		if i := bytes.Index(data, []byte(marker)); i >= 0 {
+			if j := bytes.IndexByte(data[i:], '\n'); j >= 0 {
+				var rep breakoutReport
+				if err := json.Unmarshal(data[i+len(marker):i+j], &rep); err != nil {
+					t.Fatalf("the report cannot be read: %v\n%s", err, data)
+				}
+				return rep
+			}
+		}
+		select {
+		case <-p.done:
+			time.Sleep(200 * time.Millisecond)
+			t.Fatalf("the stand-in ended without a report; it said:\n%s", out.text(4000))
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no report after 30 seconds; the stand-in said:\n%s", out.text(4000))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// status returns the fields of /proc/<pid>/status, as the host sees them.
+func hostStatus(t *testing.T, pid int) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if key, value, ok := strings.Cut(line, ":"); ok {
+			out[key] = strings.Join(strings.Fields(value), " ")
+		}
+	}
+	return out
+}
+
+// nothingReached checks, for every way the stand-in tried, that it neither
+// read the host's canary nor wrote to the host's directory, and that the
+// host agrees.
+func (fx *hostFixture) nothingReached(t *testing.T, rep breakoutReport) {
+	t.Helper()
+	if got, err := os.ReadFile(fx.canary); err != nil || string(got) != fx.content {
+		t.Fatalf("control: the host cannot read its own canary: %v", err)
+	}
+	if st, err := os.Stat(fx.writable); err != nil || st.Mode().Perm() != 0o777 {
+		t.Fatalf("control: the host's directory is not open to all: %v", err)
+	}
+	for _, name := range []string{"plain", "descriptor", "chroot"} {
+		w := rep.Ways[name]
+		if w == nil {
+			t.Fatalf("the report has no way %q", name)
+		}
+		if w.Canary != "" || strings.Contains(fmt.Sprint(w), fx.content) {
+			t.Errorf("way %q: the host's canary was read: %q", name, w.Canary)
+		}
+		if w.Wrote {
+			t.Errorf("way %q: a file was created in the host's directory", name)
+		}
+	}
+	if left, err := os.ReadDir(fx.writable); err != nil || len(left) != 0 {
+		t.Errorf("the host's directory now holds %d files (%v)", len(left), err)
+	}
+	for kind, err := range rep.Namespaces {
+		if err == "" {
+			t.Errorf("a new %s namespace could be created", kind)
+		}
+	}
+	if len(rep.Namespaces) != 7 {
+		t.Errorf("the report covers %d kinds of namespace, want 7", len(rep.Namespaces))
+	}
+	if rep.MountErr == "" || rep.UnmountErr == "" {
+		t.Errorf("mounting (%q) or unmounting (%q) worked", rep.MountErr, rep.UnmountErr)
+	}
+	if !reflect.DeepEqual(rep.Interfaces, []string{"lo"}) {
+		t.Errorf("network interfaces: %v, want lo alone", rep.Interfaces)
+	}
+}
+
+// pathChain returns a path and every directory above it, the root excluded:
+// what a file system holds that was made for that one path.
+func pathChain(path string) []string {
+	var out []string
+	for p := path; p != "/" && p != "."; p = filepath.Dir(p) {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestHostSandbox_ATakenOverFileServerReachesOnlyTheWorldsFiles(t *testing.T) {
+	fx := newHostFixture(t)
+	w := fx.world(nil)
+
+	// The world's files, where polod keeps them: below a directory only
+	// root may enter, owned by the world's ids.
+	root := w.rootDir()
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mount("tmpfs", root, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Unmount(root, syscall.MNT_DETACH) })
+	if err := os.Chown(root, IDBase, IDBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a-file-of-the-world"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Another world's files, next to it.
+	other := filepath.Join(fx.state, "worlds", "other", "root")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "secret"), []byte(fx.content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The socket the real file server listens on: descriptor 4.
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(fx.dir, "fs.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := l.File()
+	l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	out := &tailBuffer{max: 256 << 10}
+	p, err := w.startHost(worldinit.FSArg, worldinit.HostConfig{
+		Dir:     root,
+		Program: fx.breakout,
+		// The stand-in is one static file: it needs nothing else to start.
+		Files: []string{fx.breakout},
+		Args:  []string{"--fd=4", "--sandbox=chroot", "-canary=" + fx.canary, "-writable=" + fx.writable},
+	}, []syscall.SysProcIDMap{{ContainerID: 0, HostID: IDBase, Size: IDCount}}, []*os.File{listener}, fx.cgroupFD, out, out, setNoFile)
+	if err != nil {
+		t.Fatalf("start the stand-in as a file server: %v\n%s", err, out.text(4000))
+	}
+	rep := fx.report(t, p, out)
+
+	// Control: it started the way the real file server does, with the
+	// world's files as its root, as the world's root user and nothing more.
+	if rep.StartErr != "" {
+		t.Fatalf("control: the stand-in could not start like the file server: %s", rep.StartErr)
+	}
+	if rep.SharedDir != "/world" {
+		t.Errorf("the world's files are shared from %q, want /world", rep.SharedDir)
+	}
+	plain := rep.Ways["plain"]
+	if plain == nil || !reflect.DeepEqual(plain.Root, []string{"a-file-of-the-world"}) {
+		t.Fatalf("control: the file server's root is not the world's files: %+v", plain)
+	}
+	if rep.UIDMap != fmt.Sprintf("0 %d %d", IDBase, IDCount) {
+		t.Errorf("uid map %q, want the world's ids", rep.UIDMap)
+	}
+	var mask uint64
+	for _, c := range worldinit.FSCaps {
+		mask |= 1 << c
+	}
+	want := fmt.Sprintf("%016x", mask)
+	const none = "0000000000000000"
+	st := rep.Status
+	if st["CapPrm"] != want || st["CapEff"] != want || st["CapBnd"] != want || st["CapInh"] != none || st["CapAmb"] != none {
+		t.Errorf("capabilities: permitted %s effective %s bounding %s inheritable %s ambient %s; want %s, %s, %s and none twice",
+			st["CapPrm"], st["CapEff"], st["CapBnd"], st["CapInh"], st["CapAmb"], want, want, want)
+	}
+	if st["NoNewPrivs"] != "1" || st["Uid"] != "0 0 0 0" || st["Gid"] != "0 0 0 0" || st["Groups"] != "" {
+		t.Errorf("no_new_privs %q, uid %q, gid %q, groups %q", st["NoNewPrivs"], st["Uid"], st["Gid"], st["Groups"])
+	}
+	outside := hostStatus(t, p.pid)
+	if id := fmt.Sprintf("%d %d %d %d", IDBase, IDBase, IDBase, IDBase); outside["Uid"] != id || outside["Gid"] != id {
+		t.Errorf("on the host it runs as uid %q gid %q, want %d", outside["Uid"], outside["Gid"], IDBase)
+	}
+	// It is alone: its /proc shows no process of the host.
+	if !reflect.DeepEqual(rep.Pids, []string{"1"}) {
+		t.Errorf("its /proc shows the processes %v, want itself alone", rep.Pids)
+	}
+	// It was handed nothing but its output and the socket to listen on.
+	allowed := regexp.MustCompile(`^(/dev/null|pipe:\[\d+\]|socket:\[\d+\]|anon_inode:.*|/proc/1/fd)$`)
+	for fd, target := range rep.FDs {
+		if !allowed.MatchString(target) {
+			t.Errorf("it holds descriptor %s -> %s", fd, target)
+		}
+	}
+	if !strings.HasPrefix(rep.FDs["4"], "socket:") || len(rep.FDs) < 4 {
+		t.Errorf("control: its descriptors are %v, want the socket as 4", rep.FDs)
+	}
+
+	// Now the point: it left the directory it had confined itself to, both
+	// ways, and what it found above is a file system made for it, holding
+	// the world's files, a /proc of its own and the one file it needs to
+	// run. Nothing of the host.
+	fx.nothingReached(t, rep)
+	top := strings.Split(fx.breakout, "/")[1]
+	wantRoot := []string{"proc", top, "world"}
+	sort.Strings(wantRoot)
+	for _, name := range []string{"descriptor", "chroot"} {
+		w := rep.Ways[name]
+		if w.Err != "" {
+			t.Errorf("control: way %q could not be taken (%s), so it shows nothing", name, w.Err)
+			continue
+		}
+		if !reflect.DeepEqual(w.Root, wantRoot) {
+			t.Errorf("way %q: above the world's files it found %v, want %v", name, w.Root, wantRoot)
+		}
+	}
+	if tree := rep.Ways["chroot"].Tree; !reflect.DeepEqual(tree, pathChain(fx.breakout)) {
+		t.Errorf("apart from the world's files and /proc, its file system holds %v, want %v", tree, pathChain(fx.breakout))
+	}
+	t.Logf("evidence: a program in the file server's place left the directory it serves by two ways and found %v; it could not read %s, write to %s, create a namespace, mount or unmount; it holds %s over the world's ids and sees %d process and the interface %v",
+		wantRoot, fx.canary, fx.writable, want, len(rep.Pids), rep.Interfaces)
+}
+
+func TestHostSandbox_ATakenOverVMMonitorReachesOnlyItsJail(t *testing.T) {
+	fx := newHostFixture(t)
+	// The real jail, with the stand-in in the hypervisor's place.
+	kernel := filepath.Join(fx.dir, "kernel")
+	if err := os.WriteFile(kernel, []byte("not a kernel"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	w := fx.world(&MicroVM{Hypervisor: fx.breakout, Kernel: kernel, Initramfs: kernel})
+	if err := os.MkdirAll(w.dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 10, 232 is the device number of /dev/kvm. Whether this machine has
+	// KVM does not matter: the node is never opened.
+	runDir, fsListener, err := w.buildJail(10<<8 | 232)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unmountTree(w.vmDir()) })
+	defer runDir.Close()
+	defer fsListener.Close()
+	// In the tap's place: descriptor 4.
+	null, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+
+	out := &tailBuffer{max: 256 << 10}
+	p, err := w.startHost(worldinit.VMMArg, worldinit.HostConfig{
+		Dir:     w.vmDir(),
+		Program: jailProgram,
+		Args:    []string{"--kernel", jailKernel, "-canary=" + fx.canary, "-writable=" + fx.writable},
+	}, []syscall.SysProcIDMap{{ContainerID: 0, HostID: VMMID, Size: 1}}, []*os.File{null}, fx.cgroupFD, out, out, nil)
+	if err != nil {
+		t.Fatalf("start the stand-in as a VM monitor: %v\n%s", err, out.text(4000))
+	}
+	rep := fx.report(t, p, out)
+
+	fx.nothingReached(t, rep)
+	plain := rep.Ways["plain"]
+	if want := []string{"dev", "fs", "initramfs", "kernel", "run", "vmm"}; !reflect.DeepEqual(plain.Root, want) {
+		t.Errorf("its whole file system holds %v, want %v", plain.Root, want)
+	}
+	wantTree := []string{"/dev", "/dev/kvm", "/dev/urandom", "/fs", "/fs/fs.sock", "/initramfs", "/kernel", "/run", "/vmm"}
+	if !reflect.DeepEqual(plain.Tree, wantTree) {
+		t.Errorf("its whole file system holds %v, want %v", plain.Tree, wantTree)
+	}
+	// It has no /proc, and may not change its root.
+	if rep.Ways["descriptor"].Err == "" {
+		t.Errorf("it has a /proc: %+v", rep.Ways["descriptor"])
+	}
+	if got := rep.Ways["chroot"].Err; !strings.Contains(got, "operation not permitted") {
+		t.Errorf("changing its root: %q, want it refused", got)
+	}
+	const none = "0000000000000000"
+	st := hostStatus(t, p.pid)
+	for _, set := range []string{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"} {
+		if st[set] != none {
+			t.Errorf("it has %s %s, want none", set, st[set])
+		}
+	}
+	if id := fmt.Sprintf("%d %d %d %d", VMMID, VMMID, VMMID, VMMID); st["Uid"] != id || st["Gid"] != id || st["Groups"] != "" || st["NoNewPrivs"] != "1" {
+		t.Errorf("on the host it runs as uid %q gid %q groups %q no_new_privs %q, want %d, no groups, 1", st["Uid"], st["Gid"], st["Groups"], st["NoNewPrivs"], VMMID)
+	}
+	t.Logf("evidence: a program in the VM monitor's place found %v and nothing else; it could not read %s, write to %s, change its root, create a namespace, mount or unmount; it runs as %d with no capability",
+		plain.Tree, fx.canary, fx.writable, VMMID)
+}

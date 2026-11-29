@@ -3,10 +3,15 @@ package acceptance
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"polo/internal/testbed"
@@ -183,4 +188,135 @@ func vmHostProcs(t *testing.T, d *testbed.Daemon, name string) (monitor, fileSer
 		t.Fatalf("a world that is a VM has exactly a VM monitor and a file server on the host; found %+v", procs)
 	}
 	return monitor, fileServer
+}
+
+// nsMount is one mount of a mount namespace.
+type nsMount struct {
+	Type    string // the file system type
+	Options string // the options of this mount, as in mountinfo
+}
+
+func (m nsMount) has(option string) bool {
+	for _, o := range strings.Split(m.Options, ",") {
+		if o == option {
+			return true
+		}
+	}
+	return false
+}
+
+// mountNamespaceOf describes the whole mount namespace of a process, seen
+// from the root of the namespace itself: every mount by its mount point,
+// and every path outside the directories in skip with its kind ("d" a
+// directory, "f" a file, "o" anything else).
+//
+// /proc/<pid>/root is not that. It shows the root a process has given
+// itself, which for a file server is the directory it serves; what the
+// process would find if it left that directory is only visible from here.
+func mountNamespaceOf(t *testing.T, pid int, skip ...string) (map[string]nsMount, map[string]string) {
+	t.Helper()
+	// More names than this is somebody's whole file tree.
+	const tooMany = 2000
+	type result struct {
+		mounts map[string]nsMount
+		tree   map[string]string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		res := result{mounts: map[string]nsMount{}, tree: map[string]string{}}
+		defer func() { done <- res }()
+		// This thread moves into the other namespace and is used for
+		// nothing else: it is never unlocked, so it ends with this function.
+		runtime.LockOSThread()
+		task, err := os.Open(fmt.Sprintf("/proc/self/task/%d", syscall.Gettid()))
+		if err != nil {
+			res.err = err
+			return
+		}
+		defer task.Close()
+		ns, err := os.Open(fmt.Sprintf("/proc/%d/ns/mnt", pid))
+		if err != nil {
+			res.err = err
+			return
+		}
+		defer ns.Close()
+		// A thread may change its mount namespace only if no other thread
+		// shares its root and current directory.
+		if err := syscall.Unshare(syscall.CLONE_FS); err != nil {
+			res.err = fmt.Errorf("unshare: %w", err)
+			return
+		}
+		// setns: package syscall's table has no name for it.
+		setns := uintptr(308)
+		if runtime.GOARCH == "arm64" {
+			setns = 268
+		}
+		if _, _, errno := syscall.RawSyscall(setns, ns.Fd(), syscall.CLONE_NEWNS, 0); errno != 0 {
+			res.err = fmt.Errorf("setns: %w", errno)
+			return
+		}
+		// The root of this thread is now the root of that namespace, and
+		// its mount table, read through the descriptor from before, is the
+		// table of that namespace from its root.
+		fd, err := syscall.Openat(int(task.Fd()), "mountinfo", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			res.err = fmt.Errorf("mountinfo: %w", err)
+			return
+		}
+		table := os.NewFile(uintptr(fd), "mountinfo")
+		data, err := io.ReadAll(table)
+		table.Close()
+		if err != nil {
+			res.err = err
+			return
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			// id parent major:minor root mount-point options ... - type source super-options
+			before, after, ok := strings.Cut(line, " - ")
+			f, g := strings.Fields(before), strings.Fields(after)
+			if !ok || len(f) < 6 || len(g) < 1 {
+				res.err = fmt.Errorf("mountinfo line %q", line)
+				return
+			}
+			res.mounts[f[4]] = nsMount{Type: g[0], Options: f[5]}
+		}
+		res.err = filepath.WalkDir("/", func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if path == "/" {
+				return nil
+			}
+			if len(res.tree) >= tooMany {
+				return fmt.Errorf("more than %d names: this is a whole file tree", tooMany)
+			}
+			switch {
+			case d.IsDir():
+				res.tree[path] = "d"
+			case d.Type().IsRegular():
+				res.tree[path] = "f"
+			default:
+				res.tree[path] = "o"
+			}
+			for _, s := range skip {
+				if path == s && d.IsDir() {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		})
+	}()
+	res := <-done
+	if res.err != nil {
+		names := make([]string, 0, 40)
+		for path := range res.tree {
+			if strings.Count(path, "/") == 1 {
+				names = append(names, path)
+			}
+		}
+		sort.Strings(names)
+		t.Errorf("the mount namespace of pid %d, from its root: %v; its root holds %v", pid, res.err, names)
+	}
+	return res.mounts, res.tree
 }

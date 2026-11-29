@@ -3,6 +3,7 @@ package acceptance
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -125,6 +126,7 @@ func TestA04_Isolation_HostCanaryFileCannotBeRead(t *testing.T) {
 		if got := strings.Join(names, " "); got != "kvm urandom" {
 			t.Errorf("the VM monitor has the devices %q, want kvm and urandom", got)
 		}
+		vmHostFiles(t, d, monitor, fileServer, canary)
 	}
 	// The world's root is the Ubuntu base, not the host's root.
 	rootList := wsh(t, d, "home", "ls -1 / | tr '\\n' ' '")
@@ -317,6 +319,109 @@ func TestA04_Isolation_WorldRootIsUnprivilegedHostUser(t *testing.T) {
 	wsh(t, d, "home", "useradd -m alice && chown alice:alice /root/proof.txt && chmod 600 /etc/shadow && rm -f /usr/share/doc/base-files/README && su -s /bin/bash -c 'id -un' alice | grep -qx alice")
 	t.Logf("evidence: %s; its file is owned by %s:%s on the host; capabilities %s, no_new_privs set; %d privileged operations refused",
 		outside, hostUID, hostGID, keepCaps, len(denied))
+}
+
+// vmHostFiles checks everything the two host processes of a world that is
+// a VM could ever name: the whole of each one's mount namespace, seen from
+// the root of the namespace. A file server makes the directory it serves
+// its root, so its root shows the world's files and nothing else; but a
+// file server that the guest has taken over can leave that directory, and
+// what it finds then is what counts.
+func vmHostFiles(t *testing.T, d *testbed.Daemon, monitor, fileServer hostProc, canary string) {
+	t.Helper()
+	// The file server: a small file system of its own, read-only, that
+	// holds the world's files, a /proc of its own, and the files of its
+	// program, each a read-only mount of that one file. polod wrote down
+	// which files those are when it started.
+	var ready struct {
+		Files []string `json:"file_server_files"`
+	}
+	entries := findEntries(t, d, "microvm.ready", "")
+	if len(entries) != 1 || json.Unmarshal(entries[0].Payload, &ready) != nil || len(ready.Files) == 0 {
+		t.Errorf("the record does not say which files the file server's program needs: %d entries, %v", len(entries), ready.Files)
+	}
+	program := map[string]bool{}
+	for _, f := range ready.Files {
+		program[f] = true
+	}
+	mounts, tree := mountNamespaceOf(t, fileServer.Pid, "/world", "/proc")
+	if m := mounts["/"]; m.Type != "tmpfs" || !m.has("ro") {
+		t.Errorf("the root of the file server's mount namespace is %+v, want a read-only file system of its own", m)
+	}
+	if m := mounts["/world"]; m.Type != "overlay" {
+		t.Errorf("at /world the file server has %+v, want the world's files", m)
+	}
+	if m := mounts["/proc"]; m.Type != "proc" {
+		t.Errorf("at /proc the file server has %+v, want a /proc", m)
+	}
+	for point, m := range mounts {
+		switch {
+		case point == "/" || point == "/world" || point == "/proc":
+		case !program[point]:
+			t.Errorf("the file server's mount namespace holds a mount at %s (%+v) that is not a file of its program", point, m)
+		case tree[point] != "f" || !m.has("ro") || !m.has("nosuid") || !m.has("nodev"):
+			t.Errorf("the file server's %s is %q mounted %s, want one file, read-only", point, tree[point], m.Options)
+		}
+	}
+	for path, kind := range tree {
+		_, mounted := mounts[path]
+		switch {
+		case kind == "d" && (path == "/world" || path == "/proc"):
+		case kind == "d" && !mounted:
+			// A directory of the small file system: it must lead to a file
+			// of the program, or it has no business there.
+			leads := false
+			for f := range program {
+				leads = leads || strings.HasPrefix(f, path+"/")
+			}
+			if !leads {
+				t.Errorf("the file server's mount namespace holds the directory %s, which leads to no file of its program", path)
+			}
+		case kind == "f" && mounted && program[path]:
+		default:
+			t.Errorf("the file server's mount namespace holds %s (%s), which is neither the world's files, nor /proc, nor a file of its program", path, kind)
+		}
+	}
+	for f := range program {
+		if tree[f] != "f" {
+			t.Errorf("control: %s, a file of the file server's program, is not in its mount namespace", f)
+		}
+	}
+	for _, path := range []string{canary, filepath.Dir(canary), d.StateDir, bed.Dir, "/etc", "/dev", "/sys", "/tmp", "/root", "/home"} {
+		if _, there := tree[path]; there {
+			t.Errorf("the file server's mount namespace holds %s", path)
+		}
+	}
+
+	// The VM monitor: its root is the root of its namespace already. The
+	// three files it was given are read-only mounts of one file each.
+	mounts, tree = mountNamespaceOf(t, monitor.Pid)
+	want := map[string]string{
+		"/dev": "d", "/dev/kvm": "o", "/dev/urandom": "o",
+		"/fs": "d", "/fs/fs.sock": "o",
+		"/run": "d", "/run/vsock.sock": "o",
+		"/vmm": "f", "/kernel": "f", "/initramfs": "f",
+	}
+	for path, kind := range tree {
+		if want[path] != kind {
+			t.Errorf("the VM monitor's mount namespace holds %s (%s)", path, kind)
+		}
+	}
+	for path := range want {
+		if _, there := tree[path]; !there {
+			t.Errorf("control: the VM monitor's mount namespace lacks %s", path)
+		}
+	}
+	if m := mounts["/"]; m.Type != "tmpfs" || len(mounts) != 4 {
+		t.Errorf("the VM monitor's mount namespace holds %d mounts on a root of %+v, want a file system of its own and three files", len(mounts), m)
+	}
+	for _, point := range []string{"/vmm", "/kernel", "/initramfs"} {
+		if m, ok := mounts[point]; !ok || !m.has("ro") || !m.has("nosuid") || !m.has("nodev") {
+			t.Errorf("the VM monitor's %s is mounted %+v, want read-only", point, m)
+		}
+	}
+	t.Logf("evidence: seen from the root of its own mount namespace, the file server has the world's files at /world, a /proc, and %d read-only files of its program (%s) and nothing else; the VM monitor has %d names and nothing else",
+		len(program), strings.Join(ready.Files, " "), len(tree))
 }
 
 // fileServerCaps is what a world's file server holds once it serves: CHOWN,
