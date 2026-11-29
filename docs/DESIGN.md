@@ -406,6 +406,13 @@ trusted at all. `docs/THREAT_MODEL.md` states the claim.
   and a rollback restarts the VM.
 - Starting a world takes about a second longer than in namespace mode, and
   file access is slower: nothing is cached in the guest.
+- Because nothing is cached in the guest, a file on the world's root may not
+  be mapped into memory for shared writing there (private mappings, which is
+  how programs and libraries are loaded, work). Software that needs such
+  mappings, a database in write-ahead-log mode for one, has to keep those
+  files in `/dev/shm` or `/run`, which are the guest's own memory in both
+  modes. The test that moves a world between the modes reports what the
+  file server in use does.
 - The launchers install no system-call filter of their own; the monitor and
   the file server each install theirs.
 

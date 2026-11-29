@@ -47,6 +47,10 @@ on:
   one size for all.
 - Snapshots of a VM's memory, so that a checkpoint could include running
   processes and a rollback would not restart the world.
+- Shared writable memory mappings of files on a world's root. They need the
+  guest to cache file data, and `polod` writes to the same files from the
+  host; either `polod` learns to tell the guest what it changed, or a world's
+  writable layer moves into the VM as a disk.
 - A leaner guest: a kernel built for the purpose instead of a distribution
   kernel with four modules, and a start time well under a second.
 - A second hypervisor. The design does not depend on Cloud Hypervisor beyond

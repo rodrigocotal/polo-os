@@ -546,6 +546,11 @@ and then on the working branch.
   mode.
 - **No memory snapshots.** A checkpoint is of files; a rollback restarts
   the VM.
+- **Nothing of a world's files is cached in the guest.** That keeps what the
+  guest sees and what `polod` checkpoints and writes the same thing, and it
+  costs speed, and with the file server used here it means that a file on
+  the world's root cannot be mapped into memory for shared writing. `/dev/shm`
+  and `/run` can. `docs/DESIGN.md` section 4.7 and the roadmap say more.
 - **A distribution kernel as guest.** It boots in about a second. A kernel
   built for the purpose would be smaller and faster and is not something
   this slice may download or build.
