@@ -179,6 +179,12 @@ namespaces**, plus a cgroup namespace.
   sets `no_new_privs`, forbids nested user namespaces, and makes itself
   non-dumpable. Every process in the world descends from the init and inherits
   these limits.
+- **Session keyring.** The kernel keeps keys for a login session in a
+  keyring and hands that keyring to every process the session starts, across
+  user namespaces too. `polod` may be started in a session that has keys.
+  So the thread that starts a world's init first takes a new, empty session
+  keyring, and the init and every process of the world have that one. Each
+  world has its own.
 - **cgroup.** Each world's processes sit in their own cgroup (v2), which
   `polod` uses to freeze the world for a consistent checkpoint and to kill it.
 
@@ -368,6 +374,12 @@ what runs the world's processes differs.
   its own; so does the file server. Inside the VM there is `lo` and one
   device with the other address of a two-address network. IPv6 is off in the
   link's namespace.
+- **What else they are started with.** Each of the two is started with a
+  new, empty session keyring, like a world's init in namespace mode, and
+  not with `polod`'s. The file server's listening socket is made in a
+  network namespace of its own that holds nothing: a socket belongs to the
+  network it was made in, and the names and addresses of that network's
+  interfaces can be asked for through it by whoever holds it.
 - **The cgroup** holds the monitor and the file server. Freezing it stops
   the vCPUs and the file server together, which is how a running world is
   made quiet for a checkpoint; killing it ends the world. Both processes are
@@ -449,8 +461,9 @@ claim.
   version of `virtiofsd` used here reads a limit of the kernel there when it
   starts, so one cut down to the process's own entries will not do. It shows
   no other process. It does show what any unprivileged process on the host
-  can read about the kernel: its version and command line, its memory and
-  load figures.
+  can read there about the kernel and the machine: version and command
+  line, memory and load figures, the names and sizes of disks, the list of
+  devices.
 
 ## 5. The gatekeeper
 

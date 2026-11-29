@@ -54,12 +54,15 @@ There are two modes. Namespace mode first; microVM mode after it.
 
 **Claim.** A world cannot read host files, see host processes, act as a
 privileged host user, open a network connection to anything but the
-gatekeeper, or reach the owner socket.
+gatekeeper, reach the owner socket, or find the keys of the session `polod`
+was started in.
 
 **How.** User, mount, PID, UTS, IPC and network namespaces; `pivot_root`; a
 network namespace with only a loopback interface, into which `polod` places
 its own listeners; world root mapped to an unprivileged host id; a reduced
-capability bounding set, `no_new_privs`, and no nested user namespaces.
+capability bounding set, `no_new_privs`, and no nested user namespaces; a
+session keyring of the world's own, because the kernel would otherwise hand
+on `polod`'s.
 
 **Not claimed.**
 
@@ -67,7 +70,10 @@ capability bounding set, `no_new_privs`, and no nested user namespaces.
   unprivileged user namespace is a host compromise. There is no seccomp filter
   in this slice. This is why namespace mode is called a development boundary.
 - All worlds share one id range on the host. Worlds are separated from each
-  other by their namespaces, not by distinct ids.
+  other by their namespaces, not by distinct ids. What the kernel counts
+  per user id is therefore counted for all worlds together: the quota of
+  keys a user may hold is one such thing, and a world that uses it up
+  keeps the others from adding keys to their own keyrings.
 - A world can read global, non-secret host facts through `/proc` (kernel
   version, load, memory totals), and the host paths of its own layer
   directories in its mount table.
@@ -104,8 +110,9 @@ unprivileged id with no capability in any set, a file system of a kernel, a
 device node and two sockets, and no network; the file server is the world's
 own unprivileged ids, in a file system that holds the world's files, a
 `/proc` of its own and the files of its own program and nothing else of the
-host, with no network. A guest that takes over either does not thereby
-reach host files, another world, or `polod`.
+host, with no network. Neither has `polod`'s session keyring, or a socket
+that was made in the host's network. A guest that takes over either does
+not thereby reach host files, another world, or `polod`.
 
 **How.** KVM and Cloud Hypervisor, pinned by SHA-256, with its system-call
 filters on. The guest kernel and its modules, pinned and checked the same
@@ -138,8 +145,9 @@ can try more than the real programs could.
   the system-call filter `virtiofsd` installed for itself, which is its own
   and not this project's, and the kernel's handling of an unprivileged id
   in a user namespace, as for a world in namespace mode. Its `/proc` shows
-  what any unprivileged process can read about the host's kernel (version,
-  command line, memory and load figures), and no other process. It is the host's package
+  what any unprivileged process can read about the host's kernel and
+  machine (version, command line, memory and load figures, disks, devices),
+  and no other process. It is the host's package
   and is not pinned; the record says which binary ran and which files of the
   host it was given.
 - Nothing is claimed about side channels between a VM and the host or

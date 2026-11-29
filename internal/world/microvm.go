@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -240,15 +239,30 @@ func bindReadOnly(src, dst string, executable bool) error {
 
 // listenUnix makes a Unix socket that listens at path, and returns it. It
 // is for a socket that is handed to a process of a world.
+//
+// A socket belongs to the network namespace it was made in, wherever it
+// goes afterwards, and whoever holds it can ask for the names and addresses
+// of that namespace's interfaces through it. So this one is made in a
+// network namespace of its own, which holds nothing; the namespace lives
+// exactly as long as the socket. A socket with a name in the file system
+// can be connected to from any network namespace.
 func listenUnix(path string) (*os.File, error) {
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	var file *os.File
+	ns, err := netcfg.NewNamespace(func() error {
+		l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			return err
+		}
+		l.SetUnlinkOnClose(false)
+		file, err = l.File()
+		l.Close()
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	l.SetUnlinkOnClose(false)
-	file, err := l.File()
-	l.Close()
-	return file, err
+	ns.Close()
+	return file, nil
 }
 
 // kvmDevice returns the device number of the host's /dev/kvm.
@@ -460,9 +474,14 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 	}
 	p := &hostProc{done: make(chan struct{})}
 	started := make(chan error, 1)
-	go func() {
-		// The parent-death signal is tied to the thread that forks.
-		runtime.LockOSThread()
+	// The parent-death signal is tied to the thread that forks, so the
+	// thread lives as long as the process does. It takes a new session
+	// keyring first: the process is not to have polod's.
+	go sysx.OnOwnThread(func() {
+		if err := ownSessionKeyring(); err != nil {
+			started <- err
+			return
+		}
 		if err := cmd.Start(); err != nil {
 			started <- err
 			return
@@ -471,7 +490,7 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 		started <- nil
 		cmd.Wait()
 		close(p.done)
-	}()
+	})
 	err = <-started
 	// The launcher has its end of the control socket now. This copy must go:
 	// the socket closing, when the launcher becomes its program, is how

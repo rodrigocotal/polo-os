@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"polo/internal/netcfg"
+	"polo/internal/sysx"
 	"polo/internal/worldinit"
 )
 
@@ -25,6 +26,24 @@ import (
 const cloneNewCgroup = 0x02000000
 
 // allCaps lists every capability the kernel knows.
+// ownSessionKeyring gives the calling thread a new, empty session keyring,
+// so that a process started from this thread next has that one. The kernel
+// hands a session keyring on to every process a process starts, and across
+// user namespaces too; without this a world would have the keyring polod
+// was started with, and could read, change and add to the keys of the
+// session polod runs in, and so could every other world. It changes this
+// thread only, which is why it is called on the thread that then starts
+// the process, and on no other.
+//
+// On a kernel that has no keyrings there is nothing to keep apart.
+func ownSessionKeyring() error {
+	err := sysx.NewSessionKeyring()
+	if err == nil || errors.Is(err, syscall.ENOSYS) {
+		return nil
+	}
+	return fmt.Errorf("a session keyring of its own: %w", err)
+}
+
 func allCaps() []uintptr {
 	last := 40
 	if data, err := os.ReadFile("/proc/sys/kernel/cap_last_cap"); err == nil {
@@ -166,9 +185,14 @@ func (w *World) startLocked() (err error) {
 
 	// The parent-death signal is tied to the thread that forks, so the init
 	// is started from a thread that lives exactly as long as the init does.
+	// That thread first takes a new session keyring, which the init and
+	// every process of the world then have in place of polod's.
 	started := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
+	go sysx.OnOwnThread(func() {
+		if err := ownSessionKeyring(); err != nil {
+			started <- err
+			return
+		}
 		if err := cmd.Start(); err != nil {
 			started <- err
 			return
@@ -177,8 +201,7 @@ func (w *World) startLocked() (err error) {
 		started <- nil
 		cmd.Wait()
 		close(run.done)
-		// The goroutine ends without unlocking, which ends the thread.
-	}()
+	})
 	if err := <-started; err != nil {
 		conn.Close()
 		removeCgroup(cgroup)

@@ -539,6 +539,14 @@ and then on the working branch.
   was seen to fail there: on a scratch commit that let the guest cache
   files, on purpose, the world still read the old content of a file the
   host had just rewritten, and seven tests of A5, A6 and A14 failed with it.
+- Every process `polod` starts for a world, in either mode, is started
+  with a new, empty session keyring (`ownSessionKeyring` in
+  `internal/world`), and the file server's listening socket is made in a
+  network namespace of its own that holds nothing. Both came out of a
+  second review; see "Review findings". The test bed now starts every
+  `polod` with a session keyring that holds a key, as a login session
+  might, and a new A4 test looks for that key from inside a world, as root,
+  as another user and in a fork, in both modes.
 - `internal/sysx/thread.go`: code that changes the namespace of the thread
   it runs on now runs on a thread that ends with it and is never the main
   thread of the process. `polod` uses it where it enters a world's network
@@ -709,11 +717,11 @@ machine (Linux x86_64, no `/dev/kvm`), and on the `check` workflow's machine
 ## Delegation
 
 One entry for each subagent or workflow stage that was started, with the
-task, the model asked for, and why. Five subagents were started in the
+task, the model asked for, and why. Seven subagents were started in the
 whole run and no workflow. No model was fixed by configuration or replaced.
 The main session, on its own (the strongest) model, wrote everything else
 itself, including all code on a trust boundary. No subagent wrote any part
-of S1 or S2; one reviewed them, and two read logs.
+of S1 or S2; two reviewed them, and three read logs.
 
 - **M1, fake services.** Task: build `fakemail`, `fakeweb` and their shared
   request-log package (`cmd/fakemail`, `cmd/fakeweb`, `internal/fakesvc`) with
@@ -747,14 +755,29 @@ of S1 or S2; one reviewed them, and two read logs.
   check could not have seen it), and two gaps in the tests. It found the
   MCP endpoint and the rest of microVM mode sound. All four are listed
   under "Review findings" below with what was done about each.
-- **S1, reading logs of the `check` workflow** (two subagents, one for each
-  of two runs). Task: fetch the log of one job and quote named lines from
-  it: the summary, the demo's output in microVM mode, and the evidence the
-  tests printed. Model asked for: `haiku`. Why: finding and reading, with
-  one right answer and nothing to judge; they wrote nothing. Outcome: the
-  quoted lines. The first also reported that a passing A16 printed none of
-  the evidence its tests had recorded in microVM mode, which is why A16 now
-  prints it.
+- **S1, review of the fix.** Task: a second independent, adversarial
+  review, of the file server's new sandbox and what stands next to it: try
+  to get out as a file server that the guest has taken over, with no
+  system-call filter; judge whether the tests would catch a regression;
+  check the two documents for claims the code does not support. Model asked
+  for: the session's own model (`model` left unset), the strongest
+  available. Why: a review of trust-boundary code, by a reader who had not
+  seen the first review or the reasoning behind the fix. It worked on a
+  copy and changed nothing in the repository. Outcome: it could not leave
+  the file server's file system by any way it tried. It found two things
+  beside it, both shown by experiment: one medium (a world had `polod`'s
+  session keyring, in both modes) and one low (the file server's socket
+  belonged to the host's network), and gaps in the tests and documents to
+  match. Listed under "Review findings" below.
+- **S1, reading logs of the `check` workflow** (three subagents, one for
+  each of three sets of runs). Task: fetch the log of a job and quote named
+  lines from it: the summary, the demo's output in microVM mode, the
+  evidence the tests printed, the output of failed tests. Model asked for:
+  `haiku`. Why: finding and reading, with one right answer and nothing to
+  judge; they wrote nothing, and the main session did the diagnosing.
+  Outcome: the quoted lines. The first also reported that a passing A16
+  printed none of the evidence its tests had recorded in microVM mode,
+  which is why A16 now prints it.
 
 ## Review findings
 
@@ -796,3 +819,22 @@ its two host processes send it (frames, the socket it connects to, the
 output it keeps), the life cycle of a start that fails half-way, the pinned
 files, the monitor's file system, and the capability code now shared with
 namespace mode, which behaves there as before.
+
+From the second review, of the fix for finding 1 above (see Delegation). The
+reviewer could not leave the file server's new file system. Beside it:
+
+| # | Finding | What was done |
+|---|---|---|
+| 5 | Medium. The kernel hands a process's session keyring to every process it starts, across user namespaces too, and nothing gave a world another one. The two host processes of a VM world had the keyring `polod` was started with, could read, change and add keys there, and could reach each other's world through it. The same was true of every process in a world in namespace mode, since M2: an agent could read the keys of the session `polod` was started in. `polod` itself keeps nothing in a keyring, so what was exposed depended on how `polod` was started. | Fixed, in both modes. The thread that starts a world's init, a file server or a VM monitor first takes a new, empty session keyring, and the process has that one. Tests written first and seen to fail: a new A4 test starts `polod` with a keyring that holds a key and looks for it from inside a world, as root, as another user and in a fork (before the fix it read the key in namespace mode); the stand-in for a taken-over host process looks for the key of whoever started it, and adds one of its own that must not turn up there. |
+| 6 | Low. The file server's listening socket was made by `polod` in the host's network namespace. A socket belongs to the network it was made in, so a taken-over file server could ask through that descriptor for the names and addresses of the host's interfaces, although its own network namespace is empty. | Fixed. The socket is made in a network namespace of its own that holds nothing. Test written first and seen to fail: the stand-in asks every socket it was started with which interfaces it can name, and only a loopback may come back. |
+| 7 | Information. The file server's `/proc` shows more of the host than the design listed: the names and sizes of disks and the list of devices, besides the kernel's version, command line, memory and load. All of it is what any unprivileged process on the host can read. | The documents now list it. A `/proc` cut down to the file server's own entries stays on the roadmap; the `virtiofsd` used here needs one kernel limit from the whole one. |
+| 8 | Gaps in the tests: nothing about keyrings, nothing about the network a handed-over socket belongs to, and the stand-in's list of allowed descriptors was loose enough to let a process descriptor pass. | Added with findings 5 and 6; the list of descriptors now names the two kinds the Go runtime opens and no others. |
+
+What the second review tried that held: every way out of the file server's
+file system it could think of (the kept descriptor, changing root again,
+`pivot_root`, joining or creating namespaces, remounting, file handles,
+planted links, pipes and deep trees in the world's files, a directory of the
+host mounted inside the world's files beforehand); the launcher's own check
+of its mount table; surviving the end of the world's cgroup; descriptors
+left over from the launcher; and making `polod` misbehave through the list
+of the file server's program files.
