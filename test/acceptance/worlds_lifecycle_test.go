@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -322,4 +323,55 @@ su -s /bin/sh -c 'echo more >> /home/alice/note.txt; echo new > /srv/shared/from
 		t.Fatalf("back in namespace mode, after %s mode:\n%s", own, got)
 	}
 	t.Logf("evidence: a world made in namespace mode was started by a polod in %s mode with every file, owner, mode and link as before and the same tree hash %s…; it was changed there as root and as another user, rolled back to the checkpoint from namespace mode with a matching hash, and started again in namespace mode with what was written in between. Shared writable mappings in %s mode: of files in /dev/shm and /run ok, of a file on the world's root %s", own, hash[:12], own, onRoot)
+}
+
+// polod writes to the files of a running world from the host: "world put"
+// does, and so does a merge. What it writes must be what the world sees
+// next. In namespace mode the world and polod use one file system. In
+// microVM mode the guest's kernel stands in between, and it must keep no
+// copy of a file, of a directory or of the fact that a name does not exist.
+func TestWorlds_AWorldSeesAtOnceWhatTheHostWrites(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+	dir := newDir(t)
+	put := func(content, dest string) {
+		t.Helper()
+		src := filepath.Join(dir, "src")
+		if err := os.WriteFile(src, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		polo(t, d, "world", "put", "home", src, dest)
+	}
+	put("first\n", "/srv/watch/a.txt")
+	// The world reads a file, asks for a name that is not there, and lists
+	// the directory: everything a kernel might remember.
+	const look = "cat /srv/watch/a.txt; cat /srv/watch/b.txt 2>/dev/null || echo no-b; ls /srv/watch | tr '\\n' ' '"
+	if got, want := wsh(t, d, "home", look), "first\nno-b\na.txt "; got != want {
+		t.Fatalf("control: the world sees %q, want %q", got, want)
+	}
+	// The host changes all three and the world looks again, at once. The
+	// rounds differ in one character, so neither the length of a file nor
+	// the second it was written in gives the change away.
+	names := "a.txt b.txt "
+	for round := 0; round < 6; round++ {
+		a, b := fmt.Sprintf("round %d of a\n", round), fmt.Sprintf("round %d of b\n", round)
+		put(a, "/srv/watch/a.txt")
+		put(b, "/srv/watch/b.txt")
+		put("new\n", fmt.Sprintf("/srv/watch/c%d.txt", round))
+		names += fmt.Sprintf("c%d.txt ", round)
+		if got, want := wsh(t, d, "home", look), a+b+names; got != want {
+			t.Fatalf("after the host wrote round %d the world sees %q, want %q", round, got, want)
+		}
+	}
+	// The other way round: what the world writes or removes, the host has
+	// at once.
+	wsh(t, d, "home", "echo from-the-world > /srv/watch/w.txt; rm /srv/watch/c0.txt")
+	onHost := filepath.Join(worldDir(d, "home"), "root", "srv", "watch")
+	if got, err := os.ReadFile(filepath.Join(onHost, "w.txt")); err != nil || string(got) != "from-the-world\n" {
+		t.Errorf("the host reads %q of what the world just wrote (%v)", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(onHost, "c0.txt")); err == nil {
+		t.Errorf("the host still has the file the world just removed")
+	}
+	t.Logf("evidence: in 6 rounds the host rewrote one file, a second one that the world had just found missing, and added a third; each time the world's next look showed exactly that")
 }

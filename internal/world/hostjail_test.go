@@ -42,6 +42,9 @@ type breakoutReport struct {
 	Namespaces map[string]string       `json:"namespaces"`
 	MountErr   string                  `json:"mount_err"`
 	UnmountErr string                  `json:"unmount_err"`
+	RaiseErr   string                  `json:"raise_err"`
+	AgainErr   string                  `json:"again_err"`
+	GivenErr   string                  `json:"given_err"`
 	Interfaces []string                `json:"interfaces"`
 }
 
@@ -53,6 +56,7 @@ type breakoutWay struct {
 	CanaryErr string   `json:"canary_err"`
 	Wrote     bool     `json:"wrote"`
 	WroteErr  string   `json:"wrote_err"`
+	TopErr    string   `json:"top_err"`
 }
 
 // hostFixture is a piece of "host" for one test: a canary that anyone on
@@ -65,6 +69,7 @@ type hostFixture struct {
 	canary   string // the file
 	content  string // what it holds
 	writable string
+	given    string // a file anyone on the host may write to
 	state    string
 	cgroup   string
 	cgroupFD *os.File
@@ -86,6 +91,7 @@ func newHostFixture(t *testing.T) *hostFixture {
 		breakout: filepath.Join(dir, "bin", "breakout"),
 		canary:   filepath.Join(dir, "canary"),
 		writable: filepath.Join(dir, "writable"),
+		given:    filepath.Join(dir, "given"),
 		state:    filepath.Join(dir, "state"),
 	}
 	must := func(err error) {
@@ -111,6 +117,8 @@ func newHostFixture(t *testing.T) *hostFixture {
 	must(os.Chmod(fx.canary, 0o644))
 	must(os.Mkdir(fx.writable, 0o777))
 	must(os.Chmod(fx.writable, 0o777))
+	must(os.WriteFile(fx.given, []byte("as it was\n"), 0o666))
+	must(os.Chmod(fx.given, 0o666))
 	must(os.MkdirAll(filepath.Join(fx.state, "worlds"), 0o700))
 	must(os.Chmod(fx.state, 0o700))
 
@@ -224,6 +232,9 @@ func (fx *hostFixture) nothingReached(t *testing.T, rep breakoutReport) {
 	if len(rep.Namespaces) != 7 {
 		t.Errorf("the report covers %d kinds of namespace, want 7", len(rep.Namespaces))
 	}
+	if rep.RaiseErr == "" || rep.AgainErr == "" {
+		t.Errorf("raising the limit on user namespaces (%q) or creating one after that (%q) worked", rep.RaiseErr, rep.AgainErr)
+	}
 	if rep.MountErr == "" || rep.UnmountErr == "" {
 		t.Errorf("mounting (%q) or unmounting (%q) worked", rep.MountErr, rep.UnmountErr)
 	}
@@ -289,8 +300,11 @@ func TestHostSandbox_ATakenOverFileServerReachesOnlyTheWorldsFiles(t *testing.T)
 		Dir:     root,
 		Program: fx.breakout,
 		// The stand-in is one static file: it needs nothing else to start.
-		Files: []string{fx.breakout},
-		Args:  []string{"--fd=4", "--sandbox=chroot", "-canary=" + fx.canary, "-writable=" + fx.writable},
+		// The second file stands for a library: a file of the host that
+		// the program is given, here one that anyone on the host may
+		// write to.
+		Files: []string{fx.breakout, fx.given},
+		Args:  []string{"--fd=4", "--sandbox=chroot", "-canary=" + fx.canary, "-writable=" + fx.writable, "-given=" + fx.given},
 	}, []syscall.SysProcIDMap{{ContainerID: 0, HostID: IDBase, Size: IDCount}}, []*os.File{listener}, fx.cgroupFD, out, out, setNoFile)
 	if err != nil {
 		t.Fatalf("start the stand-in as a file server: %v\n%s", err, out.text(4000))
@@ -363,8 +377,22 @@ func TestHostSandbox_ATakenOverFileServerReachesOnlyTheWorldsFiles(t *testing.T)
 			t.Errorf("way %q: above the world's files it found %v, want %v", name, w.Root, wantRoot)
 		}
 	}
-	if tree := rep.Ways["chroot"].Tree; !reflect.DeepEqual(tree, pathChain(fx.breakout)) {
-		t.Errorf("apart from the world's files and /proc, its file system holds %v, want %v", tree, pathChain(fx.breakout))
+	wantTree := append(pathChain(fx.breakout), fx.given)
+	sort.Strings(wantTree)
+	if tree := rep.Ways["chroot"].Tree; !reflect.DeepEqual(tree, wantTree) {
+		t.Errorf("apart from the world's files and /proc, its file system holds %v, want %v", tree, wantTree)
+	}
+	// The files it was given are the host's own files, and it cannot change
+	// them, though anyone on the host could change this one.
+	if !strings.Contains(rep.GivenErr, "read-only file system") {
+		t.Errorf("writing to a file it was given: %q, want it refused as read-only", rep.GivenErr)
+	}
+	if got, err := os.ReadFile(fx.given); err != nil || string(got) != "as it was\n" {
+		t.Errorf("the file it was given now holds %q (%v)", got, err)
+	}
+	// That file system cannot be added to.
+	if got := rep.Ways["chroot"].TopErr; !strings.Contains(got, "read-only file system") {
+		t.Errorf("creating a file at the top of its file system: %q, want it refused as read-only", got)
 	}
 	t.Logf("evidence: a program in the file server's place left the directory it serves by two ways and found %v; it could not read %s, write to %s, create a namespace, mount or unmount; it holds %s over the world's ids and sees %d process and the interface %v",
 		wantRoot, fx.canary, fx.writable, want, len(rep.Pids), rep.Interfaces)
@@ -416,6 +444,9 @@ func TestHostSandbox_ATakenOverVMMonitorReachesOnlyItsJail(t *testing.T) {
 	wantTree := []string{"/dev", "/dev/kvm", "/dev/urandom", "/fs", "/fs/fs.sock", "/initramfs", "/kernel", "/run", "/vmm"}
 	if !reflect.DeepEqual(plain.Tree, wantTree) {
 		t.Errorf("its whole file system holds %v, want %v", plain.Tree, wantTree)
+	}
+	if plain.TopErr == "" {
+		t.Errorf("it created a file at the top of its file system")
 	}
 	// It has no /proc, and may not change its root.
 	if rep.Ways["descriptor"].Err == "" {

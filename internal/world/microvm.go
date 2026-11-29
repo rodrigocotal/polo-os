@@ -69,8 +69,13 @@ type MicroVM struct {
 	// Initramfs is what polod built for the guest: this binary as /init and
 	// the pinned kernel modules.
 	Initramfs string
-	// FileServer is virtiofsd.
-	FileServer string
+	// FileServer is virtiofsd. FileServerFiles are the host files it needs
+	// in order to start, itself included, and FileServerEnv the
+	// environment it is started with: see microvm.ProgramFiles. Its
+	// filesystem holds those files and nothing else of the host.
+	FileServer      string
+	FileServerFiles []string
+	FileServerEnv   []string
 	// MemoryMB and CPUs size every world's VM.
 	MemoryMB int
 	CPUs     int
@@ -591,11 +596,15 @@ func (w *World) startVM(run *running, cgroupDir *os.File) (err error) {
 	fsProc, err := w.startHost(worldinit.FSArg, worldinit.HostConfig{
 		Dir:     w.rootDir(),
 		Program: vm.FileServer,
+		Files:   vm.FileServerFiles,
+		Env:     vm.FileServerEnv,
 		Args: []string{
 			// The listening socket: descriptor 4.
 			"--fd=4",
-			// The namespaces are made here; the program confines itself
-			// to the world's files inside them.
+			// The namespaces and the filesystem are made by the launcher;
+			// inside them the program confines itself to the world's
+			// files. That is a second wall, not the only one: what it would
+			// find beyond is the launcher's small filesystem.
 			"--sandbox=chroot",
 			// The guest keeps no copy of file data or names: polod also
 			// writes to these files, and what it writes must be what the

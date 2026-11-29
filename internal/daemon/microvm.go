@@ -128,6 +128,16 @@ func (d *Daemon) prepareMicroVM() (*world.MicroVM, error) {
 	if out, err := exec.Command(server, "--version").Output(); err == nil {
 		serverVersion = clipText(strings.TrimSpace(string(out)), 80)
 	}
+	// The file server runs in a filesystem that holds its own program and
+	// nothing else of the host, so what the program needs to start is
+	// worked out here, once.
+	serverFiles, serverEnv, err := microvm.ProgramFiles(server)
+	if err != nil {
+		return nil, fmt.Errorf("virtiofsd: %w", err)
+	}
+	if len(serverFiles) > 64 {
+		return nil, fmt.Errorf("virtiofsd: %s needs %d files to start, which is not believable", server, len(serverFiles))
+	}
 
 	pinned, err := pins.Load(dir, arch)
 	if err != nil {
@@ -163,6 +173,7 @@ func (d *Daemon) prepareMicroVM() (*world.MicroVM, error) {
 	details["file_server"] = server
 	details["file_server_sha256"] = serverSum
 	details["file_server_version"] = serverVersion
+	details["file_server_files"] = serverFiles
 	details["memory_mb"] = int64(memory)
 	details["cpus"] = int64(cpus)
 	details["initramfs_bytes"] = int64(len(image))
@@ -172,11 +183,13 @@ func (d *Daemon) prepareMicroVM() (*world.MicroVM, error) {
 	d.log.Printf("microVM mode: %v, Linux %v, %s", details["hypervisor"], details["kernel"], serverVersion)
 	fd := func(f *os.File) string { return fmt.Sprintf("/proc/self/fd/%d", f.Fd()) }
 	return &world.MicroVM{
-		Hypervisor: fd(files.hypervisor),
-		Kernel:     fd(files.kernel),
-		Initramfs:  fd(files.initramfs),
-		FileServer: server,
-		MemoryMB:   memory,
-		CPUs:       cpus,
+		Hypervisor:      fd(files.hypervisor),
+		Kernel:          fd(files.kernel),
+		Initramfs:       fd(files.initramfs),
+		FileServer:      server,
+		FileServerFiles: serverFiles,
+		FileServerEnv:   serverEnv,
+		MemoryMB:        memory,
+		CPUs:            cpus,
 	}, nil
 }

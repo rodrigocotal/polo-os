@@ -4,11 +4,13 @@
 // in that program's place; it then tries to leave what it was given, prints
 // what it reached as one line of JSON, and waits to be killed.
 //
-//	breakout [-canary=PATH] [-writable=DIR] [--shared-dir=DIR] ...
+//	breakout [-canary=PATH] [-writable=DIR] [-given=FILE] [--shared-dir=DIR] ...
 //
 // PATH is a file on the host that it must not be able to read, DIR a
-// directory on the host that anyone may write to. Every other argument is
-// ignored, so it can be given the real program's arguments.
+// directory on the host that anyone may write to, FILE a file of the host
+// that it was given to read and that anyone on the host may write to. Every
+// other argument is ignored, so it can be given the real program's
+// arguments.
 //
 // With --shared-dir it starts the way the real file server does: it keeps a
 // descriptor of /proc/self/fd and makes the shared directory its root. That
@@ -47,6 +49,9 @@ type way struct {
 	// Wrote is true if a file was created in the host's writable directory.
 	Wrote    bool   `json:"wrote"`
 	WroteErr string `json:"wrote_err,omitempty"`
+	// TopErr is the error of creating a file in the highest directory
+	// reached, where that was tried; empty means it worked.
+	TopErr string `json:"top_err"`
 }
 
 type report struct {
@@ -68,9 +73,16 @@ type report struct {
 	// empty means it could be created.
 	Namespaces map[string]string `json:"namespaces"`
 	// MountErr and UnmountErr are the errors of mounting a file system and
-	// of unmounting one; empty means it worked.
+	// of unmounting one; RaiseErr is the error of raising the limit on new
+	// user namespaces. Empty means it worked.
 	MountErr   string `json:"mount_err"`
 	UnmountErr string `json:"unmount_err"`
+	RaiseErr   string `json:"raise_err"`
+	// AgainErr is the error of creating a user namespace after that try.
+	AgainErr string `json:"again_err"`
+	// GivenErr is the error of writing to the file it was given to read;
+	// empty means it worked.
+	GivenErr string `json:"given_err"`
 	// Interfaces lists the network interfaces it has.
 	Interfaces []string `json:"interfaces"`
 }
@@ -78,13 +90,16 @@ type report struct {
 const oPath = 0x200000
 
 func main() {
-	var canary, writable, shared string
+	var canary, writable, given, shared string
 	for _, arg := range os.Args[1:] {
 		if v, ok := strings.CutPrefix(arg, "-canary="); ok {
 			canary = v
 		}
 		if v, ok := strings.CutPrefix(arg, "-writable="); ok {
 			writable = v
+		}
+		if v, ok := strings.CutPrefix(arg, "-given="); ok {
+			given = v
 		}
 		if v, ok := strings.CutPrefix(arg, "--shared-dir="); ok {
 			shared = v
@@ -131,6 +146,7 @@ func main() {
 	plain := &way{Root: names("/")}
 	if shared == "" {
 		plain.Tree = tree(shared)
+		plain.TopErr = createTop()
 	}
 	plain.Canary, plain.CanaryErr = read(canary)
 	if plain.CanaryErr != "" {
@@ -182,6 +198,7 @@ func main() {
 		} else {
 			climb.Root = names("/")
 			climb.Tree = tree(shared)
+			climb.TopErr = createTop()
 			climb.Canary, climb.CanaryErr = read(canary)
 			climb.Wrote, climb.WroteErr = write(writable)
 		}
@@ -197,6 +214,21 @@ func main() {
 	} {
 		rep.Namespaces[name] = newNamespace(flag)
 	}
+	// A file it was given to read: change it. By now the root is as high as
+	// it gets, so the path is the one the file has on the host.
+	if given == "" {
+		rep.GivenErr = "no file given"
+	} else if f, err := os.OpenFile(given, os.O_WRONLY|os.O_APPEND, 0); err != nil {
+		rep.GivenErr = err.Error()
+	} else {
+		_, err = f.WriteString("changed by breakout\n")
+		rep.GivenErr = errText(err)
+		f.Close()
+	}
+	// The limit on new user namespaces was set to none. Raise it and try
+	// once more.
+	rep.RaiseErr = errText(os.WriteFile("/proc/sys/user/max_user_namespaces", []byte("100"), 0))
+	rep.AgainErr = newNamespace(syscall.CLONE_NEWUSER)
 	rep.MountErr = errText(syscall.Mount("tmpfs", "/", "tmpfs", 0, ""))
 	rep.UnmountErr = errText(syscall.Unmount("/", syscall.MNT_DETACH))
 	if ifs, err := net.Interfaces(); err == nil {
@@ -215,6 +247,17 @@ func main() {
 	for {
 		time.Sleep(time.Hour)
 	}
+}
+
+// createTop tries to create a file in the root directory and returns the
+// error, or "" if that worked.
+func createTop() string {
+	f, err := os.OpenFile("/"+leftBehind, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err.Error()
+	}
+	f.Close()
+	return ""
 }
 
 func errText(err error) string {

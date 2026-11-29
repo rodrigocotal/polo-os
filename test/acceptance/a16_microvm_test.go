@@ -104,6 +104,19 @@ func TestA16_MicroVM(t *testing.T) {
 	}
 	t.Logf("evidence: with every world a virtual machine (%s; file server virtiofsd), all %d tests of A4 to A14 and of a world's life passed in %s, none skipped: %s, lifecycle %d",
 		assets.Version, total, took, strings.Join(counts, ", "), passed["lifecycle"])
+	// What those tests saw in this mode, in their own words: the evidence
+	// each one recorded. The lines are marked like the output of a failed
+	// run, so that none can be taken for a result of this run.
+	var seen []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.Contains(line, "evidence: ") {
+			seen = append(seen, strings.TrimSpace(line))
+		}
+	}
+	if len(seen) == 0 {
+		t.Errorf("in microVM mode no test recorded any evidence")
+	}
+	t.Logf("recorded by those tests in microVM mode:\n%s", nestedOutput(strings.Join(seen, "\n"), nil))
 }
 
 // nestedOutput returns the output of the tests that failed in the run in

@@ -1,8 +1,10 @@
 package worldinit
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,10 +25,14 @@ import (
 //
 //	file server  ids 0..65535 inside are the world's unprivileged ids
 //	             outside, as for a namespace world. Its own mount, PID,
-//	             network, IPC, UTS and cgroup namespaces. The world's files
-//	             are attached at one mount point and it confines itself to
-//	             them. The capabilities it can ever hold are the few a file
-//	             server needs, and only over those ids.
+//	             network, IPC, UTS and cgroup namespaces. Its whole
+//	             filesystem is made here, in memory and read-only: it holds
+//	             the world's files, a /proc of its own, and the files of the
+//	             program itself, each one mounted read-only. The program
+//	             confines itself to the world's files; if it is made to leave
+//	             them, this is all there is. The capabilities it can ever
+//	             hold are the few a file server needs, and only over those
+//	             ids.
 //	VM monitor   one unprivileged id, used for nothing else. The same set of
 //	             namespaces; the network namespace is empty. Its whole
 //	             filesystem is a directory polod made, holding the kernel to
@@ -49,18 +55,22 @@ type HostConfig struct {
 	// The file server's launcher adds the directory to share itself.
 	Program string   `json:"program"`
 	Args    []string `json:"args"`
-	// Files are host paths of files the file server's program needs to
-	// start: the program itself and, unless it is one static file, its
-	// loader and libraries. Env is the environment it is started with.
+	// Files are the host files the file server's program needs in order to
+	// start, by path: the program itself and, unless it is one static
+	// file, its loader and libraries. Each appears at the same path in the
+	// file server's filesystem, and nothing else of the host does. Env is
+	// the environment the program is started with. The VM monitor has
+	// neither: its launcher refuses them.
 	Files []string `json:"files,omitempty"`
 	Env   []string `json:"env,omitempty"`
 }
 
-// fsMountPoints are where the file server's launcher may attach the world's
-// files: directories that exist on a Linux system for exactly this, and that
-// an unprivileged id can reach. (The world's root itself lies under polod's
-// state directory, which only host root can enter.)
-var fsMountPoints = []string{"/mnt", "/media", "/srv"}
+// FSWorld is where a world's files are in the filesystem its file server
+// runs in.
+const FSWorld = "/world"
+
+// fsProc is where that filesystem has its /proc.
+const fsProc = "/proc"
 
 // FSCaps is what a world's file server can hold: what virtiofsd keeps to
 // act as any of the world's ids, and the two it uses once while it starts,
@@ -182,6 +192,121 @@ func cloneTree(fd int) (int, error) {
 	return int(tree), nil
 }
 
+// The system calls that make a file system without attaching it anywhere,
+// and what they take; see fsopen(2) and fsmount(2). The numbers are the
+// same on amd64 and arm64.
+const (
+	sysFsopen   = 430
+	sysFsconfig = 431
+	sysFsmount  = 432
+
+	fsopenCloexec     = 0x1
+	fsconfigSetString = 1
+	fsconfigCmdCreate = 6
+	fsmountCloexec    = 0x1
+	mountAttrNosuid   = 0x2
+	mountAttrNodev    = 0x4
+	mountAttrNoexec   = 0x8
+
+	// stNoexec is ST_NOEXEC of statfs(2).
+	stNoexec = 0x8
+)
+
+// newFS makes an empty file system in memory, small and of this process's
+// own, and returns a descriptor of its root. It is attached nowhere yet, so
+// no path leads to it. Nothing on it can be a device, set-id or executed.
+func newFS() (int, error) {
+	kind, _ := syscall.BytePtrFromString("tmpfs")
+	fsfd, _, errno := syscall.Syscall(sysFsopen, uintptr(unsafe.Pointer(kind)), fsopenCloexec, 0)
+	if errno != 0 {
+		return -1, fmt.Errorf("fsopen: %w", errno)
+	}
+	defer syscall.Close(int(fsfd))
+	for _, option := range [][2]string{{"mode", "0755"}, {"size", "1m"}, {"nr_inodes", "1024"}} {
+		key, _ := syscall.BytePtrFromString(option[0])
+		value, _ := syscall.BytePtrFromString(option[1])
+		if _, _, errno := syscall.Syscall6(sysFsconfig, fsfd, fsconfigSetString,
+			uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(value)), 0, 0); errno != 0 {
+			return -1, fmt.Errorf("fsconfig %s: %w", option[0], errno)
+		}
+	}
+	if _, _, errno := syscall.Syscall6(sysFsconfig, fsfd, fsconfigCmdCreate, 0, 0, 0, 0); errno != 0 {
+		return -1, fmt.Errorf("fsconfig: %w", errno)
+	}
+	mount, _, errno := syscall.Syscall(sysFsmount, fsfd, fsmountCloexec, mountAttrNosuid|mountAttrNodev|mountAttrNoexec)
+	if errno != 0 {
+		return -1, fmt.Errorf("fsmount: %w", errno)
+	}
+	return int(mount), nil
+}
+
+// fsFiles checks the list of files a file server's program needs and
+// returns it without repeats. Each is an absolute path with nothing to
+// resolve in it, and none lies where the world's files or /proc will be.
+func fsFiles(cfg *HostConfig) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	program := false
+	for _, path := range cfg.Files {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+			return nil, fmt.Errorf("%q is not a plain absolute path of a file", path)
+		}
+		for _, taken := range []string{FSWorld, fsProc} {
+			if path == taken || strings.HasPrefix(path, taken+"/") {
+				return nil, fmt.Errorf("%s lies where the file server has %s", path, taken)
+			}
+		}
+		program = program || path == cfg.Program
+		if !seen[path] {
+			seen[path] = true
+			out = append(out, path)
+		}
+	}
+	if !program {
+		return nil, fmt.Errorf("the program %s is not among the files it is given", cfg.Program)
+	}
+	return out, nil
+}
+
+// bindFile makes one file of the host appear at the same path in the new
+// file system, read-only. The current directory is the root of the new
+// file system; the host's is still the root.
+func bindFile(path string) error {
+	rel := path[1:]
+	if err := os.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
+	if err != nil {
+		return err
+	}
+	f.Close()
+	if err := syscall.Mount(path, rel, "", syscall.MS_BIND, ""); err != nil {
+		return fmt.Errorf("mount %s: %w", path, err)
+	}
+	// One file, and a file: not a device, a socket or a pipe that happens
+	// to have that name.
+	if st, err := os.Lstat(rel); err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a file", path)
+	}
+	// Read-only, and never a device or set-id. A mount made in a user
+	// namespace from one of the host's must keep the restrictions that one
+	// has, and must say so; whether it may be executed is the only one that
+	// is not always asked for here.
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(rel, &st); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	flags := uintptr(syscall.MS_REMOUNT | syscall.MS_BIND | syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV)
+	if st.Flags&stNoexec != 0 {
+		flags |= syscall.MS_NOEXEC
+	}
+	if err := syscall.Mount("", rel, "", flags, ""); err != nil {
+		return fmt.Errorf("make %s read-only: %w", path, err)
+	}
+	return nil
+}
+
 // FSMain is "polod world-fs": the launcher of a world's file server. It
 // never returns.
 func FSMain() {
@@ -189,28 +314,27 @@ func FSMain() {
 	if err := fsSetup(&cfg); err != nil {
 		hostFatal(in, fmt.Errorf("file server: %w", err))
 	}
-	// The program gets no environment: nothing of polod's travels along.
-	err := syscall.Exec(cfg.Program, append([]string{cfg.Program}, cfg.Args...), []string{})
+	// The program gets the environment it was given and no other: nothing
+	// of polod's travels along.
+	env := cfg.Env
+	if env == nil {
+		env = []string{}
+	}
+	err := syscall.Exec(cfg.Program, append([]string{cfg.Program}, cfg.Args...), env)
 	hostFatal(in, fmt.Errorf("file server: run %s: %w", cfg.Program, err))
 }
 
 func fsSetup(cfg *HostConfig) error {
+	files, err := fsFiles(cfg)
+	if err != nil {
+		return err
+	}
 	// Still with the user id polod has, and no capability outside the new
 	// user namespace: that id is used to walk the root-only directories
 	// that lead to the world's root, and for nothing else.
 	rootFD, err := syscall.Open(cfg.Dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open the world root: %w", err)
-	}
-	mountPoint := ""
-	for _, dir := range fsMountPoints {
-		if st, err := os.Lstat(dir); err == nil && st.IsDir() {
-			mountPoint = dir
-			break
-		}
-	}
-	if mountPoint == "" {
-		return fmt.Errorf("none of %s exists to attach the world's files at", strings.Join(fsMountPoints, ", "))
 	}
 	if err := becomeInsideRoot(); err != nil {
 		return err
@@ -219,24 +343,69 @@ func fsSetup(cfg *HostConfig) error {
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("make mounts private: %w", err)
 	}
-	// A copy of the world's root mount, attached where this unprivileged id
-	// can reach it. It hides whatever the host has there; the host's own
-	// mount table is not touched.
+	// A copy of the world's root mount. The host's own mount table is not
+	// touched.
 	tree, err := cloneTree(rootFD)
 	if err != nil {
 		return err
 	}
-	target, err := syscall.BytePtrFromString(mountPoint)
+	// The file system the file server will have as its whole world. It
+	// must be attached somewhere before anything can be mounted in it:
+	// over the world's root, which this process holds. Where does not
+	// matter, because it becomes the root below; it is entered through its
+	// descriptor, and no path is used to find it.
+	jail, err := newFS()
+	if err != nil {
+		return err
+	}
+	if _, _, errno := syscall.Syscall6(sysMoveMount, uintptr(jail), uintptr(unsafe.Pointer(&emptyPath[0])),
+		uintptr(rootFD), uintptr(unsafe.Pointer(&emptyPath[0])), moveMountFEmptyPath|moveMountTEmptyPath, 0); errno != 0 {
+		return fmt.Errorf("attach the file server's filesystem: %w", errno)
+	}
+	if err := syscall.Fchdir(jail); err != nil {
+		return fmt.Errorf("enter the file server's filesystem: %w", err)
+	}
+	syscall.Close(jail)
+	syscall.Close(rootFD)
+
+	// From here on a path that does not start with "/" is in the new file
+	// system, and one that does is still the host's.
+	//
+	// The world's files.
+	world := FSWorld[1:]
+	if err := os.Mkdir(world, 0o755); err != nil {
+		return err
+	}
+	target, err := syscall.BytePtrFromString(world)
 	if err != nil {
 		return err
 	}
 	cwd := atFDCWD
 	if _, _, errno := syscall.Syscall6(sysMoveMount, uintptr(tree), uintptr(unsafe.Pointer(&emptyPath[0])),
 		uintptr(cwd), uintptr(unsafe.Pointer(target)), moveMountFEmptyPath, 0); errno != 0 {
-		return fmt.Errorf("attach the world's files at %s: %w", mountPoint, errno)
+		return fmt.Errorf("attach the world's files: %w", errno)
 	}
 	syscall.Close(tree)
-	syscall.Close(rootFD)
+	// A /proc for this process's own PID namespace: the program reads its
+	// own entries and the kernel's limits there. It shows no process but
+	// the file server.
+	proc := fsProc[1:]
+	if err := os.Mkdir(proc, 0o755); err != nil {
+		return err
+	}
+	if err := syscall.Mount("proc", proc, "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("mount /proc: %w", err)
+	}
+	// The program, and what it loads to start.
+	for _, path := range files {
+		if err := bindFile(path); err != nil {
+			return err
+		}
+	}
+	// Nothing is ever created in this file system again.
+	if err := syscall.Mount("", ".", "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("make the file server's filesystem read-only: %w", err)
+	}
 
 	// The file server keeps one descriptor for every file the guest knows
 	// of. The limit is raised here because the program, unprivileged, could
@@ -246,15 +415,29 @@ func fsSetup(cfg *HostConfig) error {
 		lim.Cur = lim.Max
 		syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim)
 	}
-	// No namespaces below this one, and no more capabilities than a file
-	// server needs, ever.
+	// No namespaces below this one. This is done through the host's /proc,
+	// so it comes before the host's files go; and it comes after the file
+	// systems above are attached, because one that is not yet attached
+	// counts as a mount namespace.
 	if err := forbidNamespaces(); err != nil {
 		return err
 	}
+	// Swap roots and drop the host's tree. After this no path leads out,
+	// and no descriptor does: every one opened here is closed.
+	if err := syscall.PivotRoot(".", "."); err != nil {
+		return fmt.Errorf("pivot_root: %w", err)
+	}
+	if err := syscall.Unmount(".", syscall.MNT_DETACH); err != nil {
+		return fmt.Errorf("detach the host's files: %w", err)
+	}
+	if err := syscall.Chdir("/"); err != nil {
+		return err
+	}
+	// No more capabilities than a file server needs, ever.
 	if err := limitCaps(capMask(FSCaps)); err != nil {
 		return err
 	}
-	cfg.Args = append(cfg.Args, "--shared-dir="+mountPoint)
+	cfg.Args = append(cfg.Args, "--shared-dir="+FSWorld)
 	return nil
 }
 
@@ -270,6 +453,10 @@ func VMMMain() {
 }
 
 func vmmSetup(cfg HostConfig) error {
+	// The monitor's filesystem is the directory polod made, and all of it.
+	if len(cfg.Files) != 0 || len(cfg.Env) != 0 {
+		return errors.New("a VM monitor is given no files and no environment")
+	}
 	// As in fsSetup: polod's user id, to reach the directory, then never
 	// again.
 	jailFD, err := syscall.Open(cfg.Dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
