@@ -282,6 +282,7 @@ func (d *Daemon) startWorlds() error {
 		Exe:    "/proc/self/exe",
 		Record: d.rec,
 		Log:    d.log,
+		Alert:  func(world, kind, reason string) { d.raiseAlert(world, kind, reason, nil) },
 	})
 	if err != nil {
 		return fmt.Errorf("world manager: %w", err)

@@ -213,7 +213,58 @@ boundary; see `docs/THREAT_MODEL.md`.
   of the same paths since the fork point, the merge is refused and the
   conflicting paths are listed. A merge also carries the fork's taint labels
   to the parent, because the files it brings may contain what the fork read.
+  A merge happens completely or not at all (section 4.6).
 - **Discard** deletes a world. Discarding a fork leaves the parent unchanged.
+
+### 4.5 Reading trees a world built
+
+To checkpoint, hash, compare, merge or remove a world's files, `polod` reads a
+tree whose shape the world chose. That tree is hostile input. A world can
+nest directories far deeper than a path can be long (4096 bytes), deeper than
+`polod` may have files open, and deeper than a call stack should go; it can
+plant symbolic links anywhere. So every such walk in `internal/world`
+(`walk.go`) works the same way:
+
+- A directory is opened relative to the one above it, never by a path from
+  the top. No path grows with the depth, and every step costs the same, so
+  the work is linear in the size of the tree.
+- One directory is open at a time. Going back up opens `..` and checks the
+  result against what was noted on the way down.
+- The walk is a loop with its own stack, not a recursion.
+- No symbolic link is followed. Writes into a parent's tree during a merge go
+  through `os.Root`.
+- What a walk holds in memory is bounded: a tree nested more than 100,000
+  directories deep, or a directory with more than a million entries, is
+  refused with an error that says so. Removing a tree has no such bound: a
+  world can always be discarded.
+
+The tree hash covers, for every entry: its name and place in the tree, type,
+permission bits, owner and group, size, modification time, link target, the
+extended attributes a world can see, and the content of regular files. It
+does not cover which names are hard links to the same file.
+
+### 4.6 If `polod` stops in the middle
+
+A rollback replaces a world's writable layer; a merge writes into it. Both
+take several steps (`recover.go`):
+
+- Before the first step that changes the world, `polod` leaves a note in the
+  world's directory, and removes it after the last. A `polod` that starts and
+  finds a note knows the operation did not finish.
+- A layer is put in place by exchanging two names in one step
+  (`renameat2` with `RENAME_EXCHANGE`), so a world never lacks its layer.
+- While the files are in between, the world carries the labels of both
+  states. Labels only ever err towards more.
+- A merge first makes a full copy of the parent's layer. If applying the
+  fork's changes fails, or `polod` stops meanwhile, the parent is put back
+  from that copy, files and labels, and the record says `world.merge.undone`.
+  A running parent is restarted for that, as for a rollback. The fork's
+  labels are set on the parent before the first of its files arrives, and
+  the record has `world.merge.begin` before and `world.merge` after.
+- An interrupted rollback leaves whole files, from before or after. The next
+  `polod` cleans up, keeps the labels of both, records
+  `world.rollback.interrupted` and alerts the owner to run it again, which
+  also finishes undoing outside effects.
 
 ## 5. The gatekeeper
 

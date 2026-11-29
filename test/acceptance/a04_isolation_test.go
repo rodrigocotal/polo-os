@@ -236,6 +236,11 @@ func TestA04_Isolation_WorldRootIsUnprivilegedHostUser(t *testing.T) {
 			t.Errorf("inside the world, %q succeeded:\n%s", cmd, res)
 		}
 	}
+	// The two probes of the init's descriptors mean something only if the
+	// world can list them: otherwise their loops would run over nothing.
+	if n := strings.TrimSpace(wsh(t, d, "home", `ls /proc/1/fd | wc -l`)); n == "0" || n == "" {
+		t.Errorf("the world cannot list the descriptors of its init (%q), so the probes that try to open them tested nothing", n)
+	}
 	// A command in the world inherits its three standard streams and
 	// nothing else: no descriptor of polod's leaks in.
 	if fds := strings.Fields(wsh(t, d, "home", "ls /proc/self/fd")); len(fds) != 4 {
@@ -433,4 +438,60 @@ func TestA04_Isolation_OwnerSocketRejectsOtherHostUsers(t *testing.T) {
 	}
 	t.Logf("evidence: uid 65534 is refused by the file permissions (%q) and, with all permissions opened, by the peer-credential check (%q); root still connects",
 		lastLine(out), lastLine(out2))
+}
+
+// The init of a world is the process polod starts commands through. Code in
+// the world runs as the same user, so it can send the init any signal. None
+// of them may end it: found in review, where TERM, INT, HUP and QUIT did.
+func TestA04_Isolation_InitSurvivesSignalsFromInside(t *testing.T) {
+	d := startDaemon(t)
+	newWorld(t, d, "home")
+	wsh(t, d, "home", "echo before > /root/marker; nohup sleep 300 >/dev/null 2>&1 & echo $! > /root/sleeper")
+
+	// Every signal there is, by number, to pid 1. KILL and STOP are in the
+	// list too; the kernel keeps those two from an init in any case.
+	sent := wsh(t, d, "home", `
+n=0
+for sig in $(seq 1 64); do
+  kill -s "$sig" 1 2>/dev/null && n=$((n+1))
+  sleep 0.02
+done
+echo $n`)
+	if n := strings.TrimSpace(sent); n == "0" || n == "" {
+		t.Fatalf("control: no signal could be sent to the init at all (%q)", sent)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	// The world is still there: same init, same processes, same files.
+	if got := wsh(t, d, "home", `cat /root/marker; kill -0 "$(cat /root/sleeper)" && echo sleeper-alive; test -d /proc/1 && echo init-alive`); got != "before\nsleeper-alive\ninit-alive\n" {
+		t.Fatalf("after sending every signal to the init, the world answers %q", got)
+	}
+	var show struct {
+		Running bool `json:"running"`
+	}
+	ownerJSON(t, d, &show, "world", "show", "home")
+	if !show.Running {
+		t.Fatal("polod says the world is no longer running")
+	}
+	// The init still does its work: it starts commands and reports how they
+	// end, also when they are killed by a signal.
+	if res := wexec(t, d, "home", "exit 7"); res.Code != 7 {
+		t.Fatalf("after the signals, a command's exit status is reported as %d, want 7", res.Code)
+	}
+	if res := wexec(t, d, "home", "kill -TERM $$"); res.Signal == "" && res.Code != 143 {
+		t.Fatalf("after the signals, a command killed by TERM is reported as %+v", res)
+	}
+	// Control: the signals work as usual between the world's own processes,
+	// and a command starts with the usual signal handling (a pipeline whose
+	// reader leaves ends its writer through SIGPIPE).
+	if got := wsh(t, d, "home", `kill -TERM "$(cat /root/sleeper)"; sleep 0.3; kill -0 "$(cat /root/sleeper)" 2>/dev/null || echo sleeper-gone`); got != "sleeper-gone\n" {
+		t.Fatalf("control: TERM between processes of the world: %q", got)
+	}
+	if got := wsh(t, d, "home", `yes | head -n 1 >/dev/null; echo "${PIPESTATUS[0]}"`); got != "141\n" {
+		t.Fatalf("control: a writer whose reader left ended with status %q, want 141 (SIGPIPE)", got)
+	}
+	if got := wsh(t, d, "home", `grep -E '^Sig(Ign|Blk):' /proc/self/status | tr -s '\t' ' '`); !strings.Contains(got, "SigIgn: 0000000000000000") || !strings.Contains(got, "SigBlk: 0000000000000000") {
+		t.Errorf("a command in the world starts with signals ignored or blocked:\n%s", got)
+	}
+	t.Logf("evidence: %s different signals were sent to pid 1 from inside the world; the init, a background process and the files are unchanged, polod still reports the world as running, and commands still start and report their exit status; TERM still ends an ordinary process and SIGPIPE still ends a writer", strings.TrimSpace(sent))
 }

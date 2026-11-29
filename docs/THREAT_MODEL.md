@@ -72,6 +72,19 @@ capability bounding set, `no_new_privs`, and no nested user namespaces.
   `polod` does not rely on that: the init holds no secret and `polod`
   believes nothing it says except the exit statuses of the world's commands.
 - There are no resource limits. A world can fill the disk or use all memory.
+  In the same way a world can make itself impossible to checkpoint: `polod`
+  reads a world's file tree in time and memory that grow with the tree's
+  size and not faster, whatever its shape, but it refuses a tree nested more
+  than 100,000 directories deep or a directory with more than a million
+  entries, so that reading it cannot exhaust `polod`. Such a world keeps its
+  earlier checkpoints and can still be rolled back to them, or discarded.
+- A world's own processes can send its init any signal. The init takes and
+  drops them all; only `polod` ends a world, from outside.
+- The tree hash that a rollback is checked against covers names, types,
+  modes, owners, sizes, times, link targets, visible extended attributes and
+  file content. It does not cover which names are hard links to one file.
+- A rollback, and a merge that fails, stop and restart the world's processes.
+  Process memory is not checkpointed.
 
 ### 4.2 The gatekeeper
 

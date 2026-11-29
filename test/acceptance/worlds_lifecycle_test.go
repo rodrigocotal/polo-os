@@ -3,6 +3,7 @@ package acceptance
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -138,6 +139,21 @@ func TestWorlds_ExecReportsExitStatusAndOutput(t *testing.T) {
 	if time.Since(began) > 20*time.Second || !strings.Contains(slow.Stdout, `"killed": true`) {
 		t.Fatalf("timeout: took %s: %s", time.Since(began), slow)
 	}
+	// So does the owner going away: a command lasts no longer than the
+	// owner's call. (There is no other default limit.)
+	gone := exec.Command(bed.Bin("polo"), "world", "exec", "home", "--", "/bin/sleep", "678.9")
+	gone.Env = []string{"PATH=" + os.Getenv("PATH"), "POLO_SOCKET=" + d.Socket}
+	if err := gone.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the owner's command to run in the world", 10*time.Second, func() bool {
+		return wexec(t, d, "home", "pgrep -f 'sleep 678[.]9' >/dev/null").Code == 0
+	})
+	gone.Process.Kill()
+	gone.Wait()
+	waitFor(t, "the command to end after the owner went away", 15*time.Second, func() bool {
+		return wexec(t, d, "home", "pgrep -f 'sleep 678[.]9' >/dev/null").Code != 0
+	})
 	// A command that does not exist is an error, not a hang.
 	if missing := d.Owner("world", "exec", "home", "--", "no-such-command"); missing.Code == 0 || !strings.Contains(missing.Stderr, "not found") {
 		t.Fatalf("missing command: %s", missing)

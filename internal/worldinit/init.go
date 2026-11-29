@@ -20,6 +20,7 @@ func Main() {
 	// Commands started later must not inherit what polod handed to us.
 	syscall.CloseOnExec(ControlFD)
 	syscall.Umask(0o022)
+	dropSignals()
 
 	conn, err := controlConn()
 	if err != nil {
@@ -41,6 +42,38 @@ func Main() {
 	// polod is gone. A world without its gatekeeper has no purpose; when
 	// pid 1 exits the kernel ends every process in the namespace.
 	os.Exit(0)
+}
+
+// dropSignals makes this init deaf to signals. The world's processes run as
+// the same user and may send it any signal they like; none is a reason to
+// stop. polod ends a world from outside, with a signal that cannot be caught
+// or dropped.
+//
+// The kernel keeps signals from an init that has no handler for them, but
+// the Go runtime installs handlers of its own, and its answer to TERM, INT,
+// HUP or QUIT is to exit. So the signals are taken here and dropped. They
+// are not set to "ignore", because that would be inherited by every command
+// the init starts.
+func dropSignals() {
+	var all []os.Signal
+	for n := 1; n <= 64; n++ {
+		switch sig := syscall.Signal(n); {
+		case sig == syscall.SIGKILL, sig == syscall.SIGSTOP:
+			// Cannot be caught; the kernel keeps them from an init.
+		case sig == syscall.SIGCHLD:
+			// Wanted: see reap.
+		case sig == syscall.SIGURG, n == 32, n == 33:
+			// The runtime's own; harmless when sent by someone else.
+		default:
+			all = append(all, sig)
+		}
+	}
+	c := make(chan os.Signal, 8)
+	signal.Notify(c, all...)
+	go func() {
+		for range c {
+		}
+	}()
 }
 
 func controlConn() (*net.UnixConn, error) {

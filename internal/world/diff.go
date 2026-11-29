@@ -77,62 +77,59 @@ func (w *World) diffLocked() ([]Change, error) {
 	}
 	defer unmountAll(w.lowerViewDir())
 
-	var changes []Change
-	upper := w.upperDir()
-	lower := w.lowerViewDir()
-
-	var walk func(rel string) error
-	walk = func(rel string) error {
-		entries, err := os.ReadDir(filepath.Join(upper, rel))
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			child := path.Join(rel, e.Name())
-			var ust, lst syscall.Stat_t
-			if err := syscall.Lstat(filepath.Join(upper, child), &ust); err != nil {
-				return err
-			}
-			lerr := syscall.Lstat(filepath.Join(lower, child), &lst)
-			if lerr != nil && !errors.Is(lerr, syscall.ENOENT) && !errors.Is(lerr, syscall.ENOTDIR) {
-				return lerr
-			}
-			before := lerr == nil
-			abs := "/" + child
-			utype, ltype := ust.Mode&syscall.S_IFMT, lst.Mode&syscall.S_IFMT
-
-			switch {
-			case isWhiteout(&ust):
-				if before {
-					changes = append(changes, Change{Path: abs, Kind: Deleted, covers: true, isDir: ltype == syscall.S_IFDIR})
-				}
-			case utype == syscall.S_IFDIR:
-				opaque := isOpaque(filepath.Join(upper, child))
-				switch {
-				case !before:
-					changes = append(changes, Change{Path: abs, Kind: Added, isDir: true})
-				case ltype != syscall.S_IFDIR || opaque:
-					changes = append(changes, Change{Path: abs, Kind: Replaced, covers: true, isDir: true})
-				case ust.Mode != lst.Mode || ust.Uid != lst.Uid || ust.Gid != lst.Gid:
-					changes = append(changes, Change{Path: abs, Kind: Modified, isDir: true})
-				}
-				if err := walk(child); err != nil {
-					return err
-				}
-			default:
-				kind := Added
-				if before && utype == ltype {
-					kind = Modified
-				} else if before {
-					kind = Replaced
-				}
-				changes = append(changes, Change{Path: abs, Kind: kind, covers: true})
-			}
-		}
-		return nil
-	}
-	if err := walk(""); err != nil {
+	upper, err := openCursor(w.upperDir())
+	if err != nil {
 		return nil, err
+	}
+	defer upper.close()
+	lower, err := openCursor(w.lowerViewDir())
+	if err != nil {
+		return nil, err
+	}
+	defer lower.close()
+
+	var changes []Change
+	walk := &treeWalk{a: upper, b: lower}
+	walk.visit = func(tw *treeWalk, name string, ust, lst *syscall.Stat_t) (descent, error) {
+		before := lst != nil
+		utype := ust.Mode & syscall.S_IFMT
+		var ltype uint32
+		if before {
+			ltype = lst.Mode & syscall.S_IFMT
+		}
+		switch {
+		case isWhiteout(ust):
+			if before {
+				changes = append(changes, Change{Path: tw.path(name), Kind: Deleted, covers: true, isDir: ltype == syscall.S_IFDIR})
+			}
+			return skip, nil
+		case utype == syscall.S_IFDIR:
+			opaque := isOpaque(upper.at(name))
+			switch {
+			case !before:
+				changes = append(changes, Change{Path: tw.path(name), Kind: Added, isDir: true})
+			case ltype != syscall.S_IFDIR || opaque:
+				changes = append(changes, Change{Path: tw.path(name), Kind: Replaced, covers: true, isDir: true})
+			case ust.Mode != lst.Mode || ust.Uid != lst.Uid || ust.Gid != lst.Gid:
+				changes = append(changes, Change{Path: tw.path(name), Kind: Modified, isDir: true})
+			}
+			if before && ltype == syscall.S_IFDIR {
+				return intoBoth, nil
+			}
+			return intoA, nil
+		default:
+			kind := Added
+			if before && utype == ltype {
+				kind = Modified
+			} else if before {
+				kind = Replaced
+			}
+			changes = append(changes, Change{Path: tw.path(name), Kind: kind, covers: true})
+			return skip, nil
+		}
+	}
+	if err := walk.run(); err != nil {
+		return nil, fmt.Errorf("diff: %w", err)
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	return changes, nil
@@ -150,79 +147,59 @@ type layerChange struct {
 // both with the same owner and mode is not a difference; what is inside it
 // may be.
 func compareLayers(now, then string) ([]layerChange, error) {
-	var out []layerChange
-	var walk func(rel string) error
-	walk = func(rel string) error {
-		names := map[string]bool{}
-		for _, dir := range []string{now, then} {
-			entries, err := os.ReadDir(filepath.Join(dir, rel))
-			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				return err
-			}
-			for _, e := range entries {
-				names[e.Name()] = true
-			}
-		}
-		sorted := make([]string, 0, len(names))
-		for n := range names {
-			sorted = append(sorted, n)
-		}
-		sort.Strings(sorted)
-		for _, n := range sorted {
-			child := path.Join(rel, n)
-			a, b := filepath.Join(now, child), filepath.Join(then, child)
-			var ast, bst syscall.Stat_t
-			aerr, berr := syscall.Lstat(a, &ast), syscall.Lstat(b, &bst)
-			abs := "/" + child
-			switch {
-			case aerr != nil && berr != nil:
-				continue
-			case berr != nil:
-				// Only in the layer as it is now. A plain directory is a
-				// container (new, or copied up from below): the difference
-				// is in what it holds. Anything else stands for itself.
-				if ast.Mode&syscall.S_IFMT == syscall.S_IFDIR && !isOpaque(a) {
-					out = append(out, layerChange{abs, false})
-					if err := walk(child); err != nil {
-						return err
-					}
-				} else {
-					out = append(out, layerChange{abs, true})
-				}
-				continue
-			case aerr != nil:
-				// Only in the layer as it was: the world has since removed
-				// it, or was rolled back past it. Everything below is
-				// affected.
-				out = append(out, layerChange{abs, true})
-				continue
-			}
-			aDir := ast.Mode&syscall.S_IFMT == syscall.S_IFDIR
-			bDir := bst.Mode&syscall.S_IFMT == syscall.S_IFDIR
-			if aDir && bDir {
-				switch {
-				case isOpaque(a) != isOpaque(b):
-					out = append(out, layerChange{abs, true})
-				case ast.Mode != bst.Mode || ast.Uid != bst.Uid || ast.Gid != bst.Gid:
-					out = append(out, layerChange{abs, false})
-				}
-				if err := walk(child); err != nil {
-					return err
-				}
-				continue
-			}
-			same, err := sameEntry(a, b, &ast, &bst)
-			if err != nil {
-				return err
-			}
-			if !same {
-				out = append(out, layerChange{abs, true})
-			}
-		}
-		return nil
-	}
-	if err := walk(""); err != nil {
+	a, err := openCursor(now)
+	if err != nil {
 		return nil, err
+	}
+	defer a.close()
+	b, err := openCursor(then)
+	if err != nil {
+		return nil, err
+	}
+	defer b.close()
+
+	var out []layerChange
+	walk := &treeWalk{a: a, b: b, union: true}
+	walk.visit = func(tw *treeWalk, name string, ast, bst *syscall.Stat_t) (descent, error) {
+		switch {
+		case bst == nil:
+			// Only in the layer as it is now. A plain directory is a
+			// container (new, or copied up from below): the difference is
+			// in what it holds. Anything else stands for itself.
+			if ast.Mode&syscall.S_IFMT == syscall.S_IFDIR && !isOpaque(a.at(name)) {
+				out = append(out, layerChange{tw.path(name), false})
+				return intoA, nil
+			}
+			out = append(out, layerChange{tw.path(name), true})
+			return skip, nil
+		case ast == nil:
+			// Only in the layer as it was: the world has since removed it,
+			// or was rolled back past it. Everything below is affected.
+			out = append(out, layerChange{tw.path(name), true})
+			return skip, nil
+		}
+		aDir := ast.Mode&syscall.S_IFMT == syscall.S_IFDIR
+		bDir := bst.Mode&syscall.S_IFMT == syscall.S_IFDIR
+		if aDir && bDir {
+			switch {
+			case isOpaque(a.at(name)) != isOpaque(b.at(name)):
+				out = append(out, layerChange{tw.path(name), true})
+			case ast.Mode != bst.Mode || ast.Uid != bst.Uid || ast.Gid != bst.Gid:
+				out = append(out, layerChange{tw.path(name), false})
+			}
+			return intoBoth, nil
+		}
+		same, err := sameEntry(a.at(name), b.at(name), ast, bst)
+		if err != nil {
+			return skip, err
+		}
+		if !same {
+			out = append(out, layerChange{tw.path(name), true})
+		}
+		return skip, nil
+	}
+	if err := walk.run(); err != nil {
+		return nil, fmt.Errorf("compare %s with %s: %w", now, then, err)
 	}
 	return out, nil
 }
@@ -390,9 +367,13 @@ func (m *Manager) Merge(forkName string) (MergeResult, error) {
 		return MergeResult{}, err
 	}
 	if paths := conflicts(forkChanges, parentChanges); len(paths) > 0 {
-		listed := paths
-		if len(listed) > 200 {
-			listed = listed[:200]
+		// The record gets the first of them, shortened; the owner gets all.
+		listed := make([]string, 0, 200)
+		for _, p := range paths {
+			if len(listed) == 200 {
+				break
+			}
+			listed = append(listed, clipText(p, 500))
 		}
 		m.record("world.merge.refused", parentName, map[string]any{
 			"fork": forkName, "conflicts": listed, "conflict_count": int64(len(paths)),
@@ -400,48 +381,128 @@ func (m *Manager) Merge(forkName string) (MergeResult, error) {
 		return MergeResult{}, &ConflictError{Fork: forkName, Parent: parentName, Paths: paths}
 	}
 
-	// Apply through the parent's mounted root, so that the overlay does the
-	// bookkeeping, and through os.Root on both sides, so that no symbolic
-	// link in either world can point a host-side write somewhere else.
-	src, err := os.OpenRoot(f.rootDir())
-	if err != nil {
-		return MergeResult{}, err
-	}
-	defer src.Close()
-	dst, err := os.OpenRoot(p.rootDir())
-	if err != nil {
-		return MergeResult{}, err
-	}
-	defer dst.Close()
-	if err := applyChanges(src, dst, forkChanges); err != nil {
-		return MergeResult{}, fmt.Errorf("merge of %s into %s failed part-way: %w", forkName, parentName, err)
-	}
-
 	f.mu.Lock()
 	forkLabels := append([]string{}, f.meta.Labels...)
 	f.mu.Unlock()
 	p.mu.Lock()
-	for _, l := range forkLabels {
-		found := false
-		for _, have := range p.meta.Labels {
-			found = found || have == l
-		}
-		if !found {
-			p.meta.Labels = append(p.meta.Labels, l)
-		}
-	}
-	sort.Strings(p.meta.Labels)
-	labels := append([]string{}, p.meta.Labels...)
+	labelsBefore := append([]string{}, p.meta.Labels...)
 	p.mu.Unlock()
-	if err := p.saveMeta(); err != nil {
+	labels := unionLabels(labelsBefore, forkLabels)
+
+	// A copy of the parent's layer as it is now. If the merge fails or
+	// polod stops in the middle, the parent is put back from it: see
+	// recover.go. Nothing has changed yet.
+	undoTmp := p.mergeUndoDir() + ".tmp"
+	removeTree(undoTmp)
+	removeTree(p.mergeUndoDir())
+	if err := copyTree(p.upperDir(), undoTmp); err != nil {
+		removeTree(undoTmp)
+		return MergeResult{}, fmt.Errorf("merge of %s into %s: copying the parent's layer first: %w", forkName, parentName, err)
+	}
+	if err := os.Rename(undoTmp, p.mergeUndoDir()); err != nil {
+		removeTree(undoTmp)
 		return MergeResult{}, err
 	}
-	if _, err := m.record("world.merge", parentName, map[string]any{
-		"fork": forkName, "fork_point": forkPoint, "applied": int64(len(forkChanges)), "labels": labels,
+	abandon := func(err error) (MergeResult, error) {
+		// Given up before anything changed.
+		removeTree(p.mergeUndoDir())
+		p.clearPending()
+		return MergeResult{}, err
+	}
+	if err := p.setPending(pendingNote{Op: "merge", Fork: forkName, LabelsBefore: labelsBefore}); err != nil {
+		return abandon(err)
+	}
+	// The labels come first: whatever of the fork's files reaches the
+	// parent, the parent already carries the fork's labels.
+	if err := p.setLabels(labels); err != nil {
+		p.setLabels(labelsBefore)
+		return abandon(err)
+	}
+	if _, err := m.record("world.merge.begin", parentName, map[string]any{
+		"fork": forkName, "fork_point": forkPoint, "changes": int64(len(forkChanges)), "labels": labels,
 	}); err != nil {
+		p.setLabels(labelsBefore)
+		return abandon(err)
+	}
+
+	// Apply through the parent's mounted root, so that the overlay does the
+	// bookkeeping, and through os.Root on both sides, so that no symbolic
+	// link in either world can point a host-side write somewhere else.
+	applyErr := func() error {
+		src, err := os.OpenRoot(f.rootDir())
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		dst, err := os.OpenRoot(p.rootDir())
+		if err != nil {
+			return err
+		}
+		defer dst.Close()
+		return applyChanges(src, dst, forkChanges)
+	}()
+	if applyErr == nil {
+		_, applyErr = m.record("world.merge", parentName, map[string]any{
+			"fork": forkName, "fork_point": forkPoint, "applied": int64(len(forkChanges)), "labels": labels,
+		})
+	}
+	if applyErr != nil {
+		if undoErr := p.undoMerge(forkName, labelsBefore, applyErr.Error()); undoErr != nil {
+			return MergeResult{}, fmt.Errorf("merge of %s into %s failed part-way (%v) and could not be undone: %w; polod will undo it when it next starts", forkName, parentName, applyErr, undoErr)
+		}
+		return MergeResult{}, fmt.Errorf("merge of %s into %s failed and was undone, %s is as it was before: %w", forkName, parentName, parentName, applyErr)
+	}
+	// Done and recorded. The note goes first: without it the copy is just
+	// something to remove.
+	if err := p.clearPending(); err != nil {
 		return MergeResult{}, err
 	}
+	removeTree(p.mergeUndoDir())
 	return MergeResult{Fork: forkName, Parent: parentName, Applied: len(forkChanges), Labels: labels}, nil
+}
+
+// undoMerge puts a parent back as it was before a merge that failed: its
+// writable layer from the copy made first, and its labels. A running parent
+// has to be stopped for that, since its root is mounted on the layer; it is
+// started again afterwards. The caller holds p.op.
+func (p *World) undoMerge(forkName string, labelsBefore []string, reason string) error {
+	name := p.meta.Name
+	wasRunning := p.run != nil
+	if wasRunning {
+		p.stopLocked("a merge of " + forkName + " failed and is undone")
+	}
+	unmountAll(p.rootDir())
+	if err := p.swapUpper(p.mergeUndoDir()); err != nil {
+		return err
+	}
+	if err := p.setLabels(labelsBefore); err != nil {
+		return err
+	}
+	if _, err := p.m.record("world.merge.undone", name, map[string]any{
+		"fork": forkName, "reason": clipText(reason, 300), "labels": labelsBefore, "processes_stopped": wasRunning,
+	}); err != nil {
+		return err
+	}
+	if err := p.clearPending(); err != nil {
+		return err
+	}
+	if wasRunning {
+		if err := p.startLocked(); err != nil {
+			return fmt.Errorf("the files of %s are as before the merge, but it did not start again: %w", name, err)
+		}
+		p.m.record("world.start", name, map[string]any{"init_pid": int64(p.run.pid), "after_merge_undone": forkName})
+		return nil
+	}
+	// A stopped parent had its root mounted for the merge by quiesce, whose
+	// release will unmount it again.
+	return p.mountRoot()
+}
+
+func clipText(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
 }
 
 // applyChanges replays a fork's changes onto the parent's root. Changes are
@@ -458,7 +519,7 @@ func applyChanges(src, dst *os.Root, changes []Change) error {
 			continue
 		}
 		if c.Kind == Deleted {
-			if err := dst.RemoveAll(rel); err != nil {
+			if err := removeInRoot(dst, rel); err != nil {
 				return err
 			}
 			continue
@@ -472,7 +533,7 @@ func applyChanges(src, dst *os.Root, changes []Change) error {
 			return fmt.Errorf("%s: no stat data", c.Path)
 		}
 		if c.Kind == Replaced || !c.isDir {
-			if err := dst.RemoveAll(rel); err != nil {
+			if err := removeInRoot(dst, rel); err != nil {
 				return err
 			}
 		}
@@ -527,6 +588,31 @@ func applyChanges(src, dst *os.Root, changes []Change) error {
 		}
 	}
 	return nil
+}
+
+// removeInRoot removes the entry rel of a world's tree, with everything
+// below it, however deep that is. The directory that holds the entry is
+// found through the os.Root, so a symbolic link cannot lead out of the tree.
+func removeInRoot(root *os.Root, rel string) error {
+	dir, name := path.Split(rel)
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := root.Open(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer parent.Close()
+	fd, err := syscall.Openat(int(parent.Fd()), ".", dirFlags, 0)
+	if err != nil {
+		return err
+	}
+	c := &cursor{fd: fd}
+	defer c.close()
+	return removeAt(c, name)
 }
 
 func timeOf(ts syscall.Timespec) time.Time {

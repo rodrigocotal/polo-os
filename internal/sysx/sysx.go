@@ -1,6 +1,7 @@
 // Package sysx holds the few system calls PoloOS needs that package syscall
 // does not wrap: file times and extended attributes without following
-// symbolic links, and mknodat.
+// symbolic links, mknodat, unlinkat with flags, and the exchange of two
+// names.
 package sysx
 
 import (
@@ -44,6 +45,43 @@ func Mknodat(dirfd int, name string, mode uint32, dev int) error {
 	}
 	if _, _, errno := syscall.Syscall6(syscall.SYS_MKNODAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)),
 		uintptr(mode), uintptr(dev), 0, 0); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// AtRemoveDir makes Unlinkat remove a directory.
+const AtRemoveDir = 0x200
+
+// Unlinkat is unlinkat(2): it removes the entry name of the directory open
+// as dirfd. With AtRemoveDir it removes an empty directory, without it
+// anything else.
+func Unlinkat(dirfd int, name string, flags int) error {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(flags)); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// Exchange swaps what the two paths name, in one step: at no moment is
+// either name missing. It is renameat2(2) with RENAME_EXCHANGE.
+func Exchange(a, b string) error {
+	pa, err := syscall.BytePtrFromString(a)
+	if err != nil {
+		return err
+	}
+	pb, err := syscall.BytePtrFromString(b)
+	if err != nil {
+		return err
+	}
+	const renameExchange = 2
+	cwd := AtFDCWD
+	if _, _, errno := syscall.Syscall6(sysRenameat2, uintptr(cwd), uintptr(unsafe.Pointer(pa)),
+		uintptr(cwd), uintptr(unsafe.Pointer(pb)), renameExchange, 0); errno != 0 {
 		return errno
 	}
 	return nil

@@ -93,6 +93,9 @@ type Options struct {
 	// may be nil.
 	RunFiles func(world string) map[string]RunFile
 	Log      *log.Logger
+	// Alert tells the owner about something that needs their attention. It
+	// may be nil.
+	Alert func(world, kind, reason string)
 }
 
 // RunFile is a file placed under /run when a world starts.
@@ -228,6 +231,10 @@ func NewManager(opts Options) (*Manager, error) {
 		// A mount left by a polod that did not shut down cleanly.
 		unmountAll(w.rootDir())
 		unmountAll(w.lowerViewDir())
+		// And whatever it was in the middle of.
+		if err := m.recoverWorld(w); err != nil {
+			return nil, err
+		}
 		m.worlds[meta.Name] = w
 	}
 	return m, nil
@@ -311,11 +318,11 @@ func (m *Manager) Create(name string) (Info, error) {
 		return Info{}, err
 	}
 	if _, err := m.record("world.create", name, map[string]any{"kind": KindHome, "lowers": w.meta.Lowers}); err != nil {
-		os.RemoveAll(w.dir())
+		removeTree(w.dir())
 		return Info{}, err
 	}
 	if err := w.saveMeta(); err != nil {
-		os.RemoveAll(w.dir())
+		removeTree(w.dir())
 		return Info{}, err
 	}
 	m.worlds[name] = w
@@ -440,9 +447,9 @@ func (m *Manager) Discard(name string) error {
 	m.mu.Lock()
 	delete(m.worlds, name)
 	m.mu.Unlock()
-	// The tree holds whatever the world wrote. RemoveAll does not follow
-	// symlinks.
-	return os.RemoveAll(w.dir())
+	// The tree holds whatever the world wrote: it is removed without
+	// following a symbolic link, and whatever its shape.
+	return removeTree(w.dir())
 }
 
 // Shutdown stops every running world. polod calls it before it exits.

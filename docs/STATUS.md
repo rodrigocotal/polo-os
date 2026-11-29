@@ -107,9 +107,15 @@ is only visible to someone who kept a later head.
   outside. The world's init and all its processes die with `polod`.
 - `internal/netcfg`: loopback up, add an address, run a function in another
   network namespace, with system calls only.
-- Host-side access to a world's files (tree hash, merge) goes through
-  `os.Root`, so a symbolic link planted by a world cannot redirect a write or
-  a read of `polod` to a host path.
+- Host-side access to a world's files never follows a symbolic link and
+  never builds a path that grows with the tree: directories are opened one
+  relative to the other (`walk.go`), and a merge writes through `os.Root`.
+  A link planted by a world cannot redirect a read or a write of `polod`, and
+  a tree of any shape is read in time linear in its size.
+- Rollback and merge survive `polod` stopping in the middle: a note on disk,
+  layers exchanged in one step, a merge undone from a copy of the parent's
+  layer (`recover.go`). These two points were reworked after the review; see
+  "Review findings".
 - `polo world create|list|show|start|stop|exec|checkpoint|rollback|fork|diff|merge|discard|hash`.
 - Acceptance tests A4 (isolation), A5 (rollback) and A6 (forks), each with
   positive controls, plus tests for a killed `polod` and a restarted one.
@@ -123,6 +129,12 @@ is only visible to someone who kept a later head.
   checkpoints need block-level snapshots (see `docs/ROADMAP.md`).
 - Merge carries file content, type, owner, mode and (for regular files) time.
   It does not carry extended attributes or hard-link identity.
+- A merge copies the parent's whole writable layer first, so that it can be
+  undone. That costs as much as a checkpoint.
+- A tree nested more than 100,000 directories deep, or a directory with more
+  than a million entries, is refused by checkpoint, hash, diff and merge, to
+  bound what reading it costs `polod`. Such a world can still be rolled back
+  to an earlier checkpoint, and discarded.
 - No system-call filter and no CPU, memory or disk limits. Namespace mode is
   a development boundary; the brief asks for namespaces, `pivot_root` and a
   reduced capability set, and that is what there is.
@@ -414,13 +426,23 @@ including all code on a trust boundary.
 
 ## Review findings
 
-From the M2 isolation review (see Delegation). State as of this commit:
+From the M2 isolation review (see Delegation). The reviewer found no way out
+of a world. What it did find, and what was done:
 
-| # | Finding | State |
+| # | Finding | What was done |
 |---|---|---|
-| 1 | Medium. A world that nests directories about 2000 deep makes `checkpoint` fail (path too long) and makes the tree hash take time quadratic in the depth. | open; next |
-| 2 | Medium. `merge` is not atomic: a failure part-way leaves the parent with some of the fork's files but without its labels and without a record entry. | open; next |
-| 3 | Low. A world can end itself by sending `TERM`, `INT`, `HUP` or `QUIT` to its init. | open; next |
-| 4 | Low. A crash between the two renames of a rollback leaves the world without its writable layer; nothing cleans up at the next start. | open; next |
-| 5 | Low. `polo world exec` has no default time limit, so an init that never reports an exit holds the call until the world is stopped. | open; next |
-| 6 | Info. The tree hash does not cover extended attributes or hard-link identity. | open; next |
+| 1 | Medium. A world that nests directories about 2000 deep made `checkpoint` fail (path too long) and made the tree hash take time quadratic in the depth. | Fixed. Every walk of a world's tree is now descriptor-relative, iterative and linear (`internal/world/walk.go`). Hashing a 6000-deep chain went from 53 s to 0.25 s. Test: a world with a 25,000-deep chain and a chain of 255-byte names is hashed, checkpointed, rolled back, forked, diffed, merged and discarded. Found on the way: Go's `os.RemoveAll` keeps one open file per level, so discard would have failed on a tree deeper than the open-file limit; removal now keeps one. Bounded on purpose: 100,000 levels and a million entries per directory, beyond which a tree is refused (not removal). |
+| 2 | Medium. `merge` was not atomic: a failure part-way left the parent with some of the fork's files, without its labels and without a record entry. | Fixed. The fork's labels are set and `world.merge.begin` is recorded before the first file is applied; a full copy of the parent's layer is made first, and a merge that fails, or is interrupted by `polod` stopping, is undone from it. Tests: a merge that fails after applying part of the changes; a `polod` started on the state of an interrupted merge. |
+| 3 | Low. A world could end itself by sending `TERM`, `INT`, `HUP` or `QUIT` to its init. | Fixed. The init takes and drops every signal. Test: all 64 signals sent to pid 1 from inside; the world carries on, and its own processes still get ordinary signal behaviour. |
+| 4 | Low. A crash between the two renames of a rollback left the world without its writable layer; nothing cleaned up at the next start. | Fixed. Layers are exchanged in one step; a note on disk marks an unfinished rollback; the next `polod` cleans up, keeps the labels of both states, records it and alerts the owner to run the rollback again. Test: a `polod` started on the state of an interrupted rollback, and on stray copies. |
+| 5 | Low. `polo world exec` has no default time limit, so an init that never reports an exit holds the call. | Kept as it is, on purpose: an owner may run a long command. The call ends when the owner's command goes away (now tested), at `--timeout`, or when the world stops, and 10 seconds after any of those if the init does not answer. |
+| 6 | Info. The tree hash did not cover extended attributes or hard-link identity. | Partly fixed. The hash now covers the extended attributes a world can see. Which names are hard links to one file is still not covered; the copy that a rollback restores does preserve hard links (unit test), but the hash would not notice if it stopped doing so. Stated in `docs/THREAT_MODEL.md`. |
+
+Gaps in the tests that the review named, and their state: hostile trees fed
+to the host side (added: A5 deep trees; unit tests for the walker, its bounds,
+a directory moved during a walk, links out of the tree); merge failing
+part-way (added); a merge writing outside the parent through a planted link
+(added as a unit test of the apply step and of removal); signals to the init
+(added); recovery after an interrupted rollback (added); the probe of the
+init's descriptors could pass without testing anything if they could not be
+listed (now asserted that they can).

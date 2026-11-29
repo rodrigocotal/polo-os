@@ -74,7 +74,7 @@ func (w *World) checkpointLocked(note, by string) (Checkpoint, error) {
 
 	id := fmt.Sprintf("c%d", w.meta.NextCP+1)
 	dir := w.checkpointDir(id)
-	if err := os.RemoveAll(dir); err != nil {
+	if err := removeTree(dir); err != nil {
 		return Checkpoint{}, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -82,16 +82,16 @@ func (w *World) checkpointLocked(note, by string) (Checkpoint, error) {
 	}
 	tmp := filepath.Join(dir, "upper.tmp")
 	if err := copyTree(w.upperDir(), tmp); err != nil {
-		os.RemoveAll(dir)
+		removeTree(dir)
 		return Checkpoint{}, fmt.Errorf("checkpoint %s of %s: %w", id, w.meta.Name, err)
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, "upper")); err != nil {
-		os.RemoveAll(dir)
+		removeTree(dir)
 		return Checkpoint{}, err
 	}
 	hash, entries, err := hashTree(w.rootDir())
 	if err != nil {
-		os.RemoveAll(dir)
+		removeTree(dir)
 		return Checkpoint{}, fmt.Errorf("hash %s: %w", w.meta.Name, err)
 	}
 
@@ -102,7 +102,7 @@ func (w *World) checkpointLocked(note, by string) (Checkpoint, error) {
 		"checkpoint": id, "note": note, "by": by, "tree_hash": hash, "entries": int64(entries), "labels": labels,
 	})
 	if err != nil {
-		os.RemoveAll(dir)
+		removeTree(dir)
 		return Checkpoint{}, err
 	}
 	cp := Checkpoint{ID: id, Time: time.Now().UTC(), Note: note, By: by, RecordSeq: seq, TreeHash: hash, Labels: labels}
@@ -176,39 +176,34 @@ func (m *Manager) Rollback(name, checkpoint string, between func(cp Checkpoint) 
 	}
 	unmountAll(w.rootDir())
 
-	// Build the restored layer next to the live one and swap them, so that
-	// a failure half-way leaves the world as it was.
-	restored := w.upperDir() + ".restore"
-	discard := w.upperDir() + ".discard"
-	os.RemoveAll(restored)
-	os.RemoveAll(discard)
+	// Build the restored layer next to the live one. Nothing has changed
+	// yet: a failure here leaves the world as it was.
+	restored := w.restoreDir()
+	removeTree(restored)
 	if err := copyTree(snapshot, restored); err != nil {
-		os.RemoveAll(restored)
+		removeTree(restored)
 		return res, fmt.Errorf("restore %s of %s: %w", cp.ID, name, err)
 	}
-	if err := os.Rename(w.upperDir(), discard); err != nil {
-		os.RemoveAll(restored)
-		return res, err
-	}
-	if err := os.Rename(restored, w.upperDir()); err != nil {
-		os.Rename(discard, w.upperDir())
-		return res, err
-	}
-	os.RemoveAll(discard)
-	// The overlay's work directory belongs to the old layer.
-	if err := os.RemoveAll(w.workDir()); err != nil {
-		return res, err
-	}
-	if err := os.Mkdir(w.workDir(), 0o700); err != nil {
-		return res, err
-	}
 
+	// From here on the world changes. The note tells a polod that starts
+	// after this one stopped in the middle; see recover.go.
 	w.mu.Lock()
 	res.LabelsBefore = append([]string{}, w.meta.Labels...)
-	w.meta.Labels = append([]string{}, cp.Labels...)
-	res.LabelsAfter = append([]string{}, cp.Labels...)
 	w.mu.Unlock()
-	if err := w.saveMeta(); err != nil {
+	res.LabelsAfter = append([]string{}, cp.Labels...)
+	if err := w.setPending(pendingNote{Op: "rollback", Checkpoint: cp.ID, LabelsBefore: res.LabelsBefore}); err != nil {
+		removeTree(restored)
+		return res, err
+	}
+	// While the files are in between, the world has the labels of both
+	// states.
+	if err := w.setLabels(unionLabels(res.LabelsBefore, cp.Labels)); err != nil {
+		return res, err
+	}
+	if err := w.swapUpper(restored); err != nil {
+		return res, err
+	}
+	if err := w.setLabels(cp.Labels); err != nil {
 		return res, err
 	}
 
@@ -245,6 +240,10 @@ func (m *Manager) Rollback(name, checkpoint string, between func(cp Checkpoint) 
 		return res, err
 	}
 	res.RecordSeq = seq
+	// The rollback is done and recorded.
+	if err := w.clearPending(); err != nil {
+		return res, err
+	}
 
 	if wasRunning {
 		if err := w.startLocked(); err != nil {
@@ -325,22 +324,22 @@ func (m *Manager) Fork(parent, name, checkpoint, kind, task string) (Info, error
 		TaskID: "fork-" + name,
 	}}
 	if err := f.makeDirs(); err != nil {
-		os.RemoveAll(f.dir())
+		removeTree(f.dir())
 		return Info{}, err
 	}
 	// The root directory of the fork looks like the parent's did.
 	if err := copyRootAttrs(filepath.Join(p.checkpointDir(cp.ID), "upper"), f.upperDir()); err != nil {
-		os.RemoveAll(f.dir())
+		removeTree(f.dir())
 		return Info{}, err
 	}
 	if _, err := m.record("world.fork", name, map[string]any{
 		"parent": parent, "checkpoint": cp.ID, "kind": kind, "labels": f.meta.Labels,
 	}); err != nil {
-		os.RemoveAll(f.dir())
+		removeTree(f.dir())
 		return Info{}, err
 	}
 	if err := f.saveMeta(); err != nil {
-		os.RemoveAll(f.dir())
+		removeTree(f.dir())
 		return Info{}, err
 	}
 	m.mu.Lock()

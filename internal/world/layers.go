@@ -58,7 +58,7 @@ func buildSystemLayer(layerDir string, files map[string]SystemFile) (string, err
 	if _, err := os.Stat(filepath.Join(dir, ".complete")); err == nil {
 		return filepath.Join(dir, "layer"), nil
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := removeTree(dir); err != nil {
 		return "", err
 	}
 	layer := filepath.Join(dir, "layer")
@@ -283,65 +283,119 @@ type inodeKey struct{ dev, ino uint64 }
 // attributes (including the overlay's opaque markers).
 //
 // The caller guarantees that nothing writes to src meanwhile: the world is
-// stopped or frozen.
+// stopped or frozen. The tree may be of any shape: see walk.go.
 func copyTree(src, dst string) error {
-	return copyEntry(src, dst, map[inodeKey]string{})
-}
-
-func copyEntry(src, dst string, links map[inodeKey]string) error {
-	var st syscall.Stat_t
-	if err := syscall.Lstat(src, &st); err != nil {
+	var top syscall.Stat_t
+	if err := syscall.Lstat(src, &top); err != nil {
 		return fmt.Errorf("lstat %s: %w", src, err)
 	}
-	perm := st.Mode & 0o7777
-
-	switch st.Mode & syscall.S_IFMT {
-	case syscall.S_IFDIR:
-		if err := syscall.Mkdir(dst, 0o700); err != nil {
-			return fmt.Errorf("mkdir %s: %w", dst, err)
-		}
-		entries, err := os.ReadDir(src)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if err := copyEntry(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name()), links); err != nil {
-				return err
-			}
-		}
-
-	case syscall.S_IFREG:
-		key := inodeKey{uint64(st.Dev), st.Ino}
-		if st.Nlink > 1 {
-			if first, ok := links[key]; ok {
-				return os.Link(first, dst)
-			}
-			links[key] = dst
-		}
-		if err := copyFile(src, dst); err != nil {
-			return err
-		}
-
-	case syscall.S_IFLNK:
-		target, err := os.Readlink(src)
-		if err != nil {
-			return err
-		}
-		if err := os.Symlink(target, dst); err != nil {
-			return err
-		}
-
-	case syscall.S_IFCHR, syscall.S_IFBLK, syscall.S_IFIFO, syscall.S_IFSOCK:
-		// Whiteouts are character devices 0:0. A world cannot create any
-		// other device node, and its root is mounted nodev in any case.
-		if err := syscall.Mknod(dst, st.Mode, int(st.Rdev)); err != nil {
-			return fmt.Errorf("mknod %s: %w", dst, err)
-		}
-
-	default:
-		return fmt.Errorf("%s: unknown file type %o", src, st.Mode&syscall.S_IFMT)
+	if top.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return fmt.Errorf("%s is not a directory", src)
 	}
+	if err := syscall.Mkdir(dst, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dst, err)
+	}
+	// The first copy of a file with several names is also given a name in
+	// this directory, next to the copy, so that its other names can be
+	// linked to it from wherever in the tree they turn up.
+	links := dst + linksSuffix
+	if err := removeTree(links); err != nil {
+		return err
+	}
+	if err := syscall.Mkdir(links, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", links, err)
+	}
+	defer removeTree(links)
 
+	from, err := openCursor(src)
+	if err != nil {
+		return err
+	}
+	defer from.close()
+	to, err := openCursor(dst)
+	if err != nil {
+		return err
+	}
+	defer to.close()
+
+	linked := map[inodeKey]bool{}
+	w := &treeWalk{a: from}
+	w.visit = func(_ *treeWalk, name string, st, _ *syscall.Stat_t) (descent, error) {
+		in, out := from.at(name), to.at(name)
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFDIR:
+			if err := syscall.Mkdir(out, 0o700); err != nil {
+				return skip, fmt.Errorf("mkdir %q: %w", clipName(name), err)
+			}
+			// Owner, mode and times are set when the walk comes back:
+			// filling the directory would change its times again.
+			if err := to.enter(name); err != nil {
+				return skip, err
+			}
+			return intoA, nil
+
+		case syscall.S_IFREG:
+			var first string
+			if st.Nlink > 1 {
+				key := inodeKey{uint64(st.Dev), st.Ino}
+				first = filepath.Join(links, fmt.Sprintf("%d-%d", key.dev, key.ino))
+				if linked[key] {
+					return skip, os.Link(first, out)
+				}
+				linked[key] = true
+			}
+			if err := copyFile(in, out); err != nil {
+				return skip, err
+			}
+			if err := copyAttrs(in, out, st); err != nil {
+				return skip, err
+			}
+			if first != "" {
+				return skip, os.Link(out, first)
+			}
+			return skip, nil
+
+		case syscall.S_IFLNK:
+			target, err := os.Readlink(in)
+			if err != nil {
+				return skip, err
+			}
+			if err := os.Symlink(target, out); err != nil {
+				return skip, err
+			}
+
+		case syscall.S_IFCHR, syscall.S_IFBLK, syscall.S_IFIFO, syscall.S_IFSOCK:
+			// Whiteouts are character devices 0:0. A world cannot create
+			// any other device node, and its root is mounted nodev in any
+			// case.
+			if err := syscall.Mknod(out, st.Mode, int(st.Rdev)); err != nil {
+				return skip, fmt.Errorf("mknod %q: %w", clipName(name), err)
+			}
+
+		default:
+			return skip, fmt.Errorf("%q: unknown file type %o", clipName(name), st.Mode&syscall.S_IFMT)
+		}
+		return skip, copyAttrs(in, out, st)
+	}
+	w.leave = func(_ *treeWalk, name string, st *syscall.Stat_t) error {
+		if err := to.leave(); err != nil {
+			return err
+		}
+		return copyAttrs(from.at(name), to.at(name), st)
+	}
+	if err := w.run(); err != nil {
+		return fmt.Errorf("copy %s: %w", src, err)
+	}
+	return copyAttrs(src, dst, &top)
+}
+
+// linksSuffix names the directory copyTree keeps next to its destination
+// while it works.
+const linksSuffix = ".links"
+
+// copyAttrs gives dst the extended attributes, owner, mode and times of src,
+// whose stat data is st.
+func copyAttrs(src, dst string, st *syscall.Stat_t) error {
 	if err := copyXattrs(src, dst); err != nil {
 		return err
 	}
@@ -350,12 +404,12 @@ func copyEntry(src, dst string, links map[inodeKey]string) error {
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFLNK {
 		// After the owner: changing the owner clears set-id bits.
-		if err := syscall.Chmod(dst, perm); err != nil {
-			return fmt.Errorf("chmod %s: %w", dst, err)
+		if err := syscall.Chmod(dst, st.Mode&0o7777); err != nil {
+			return fmt.Errorf("chmod: %w", err)
 		}
 	}
 	if err := sysx.Lutimes(dst, st.Atim, st.Mtim); err != nil {
-		return fmt.Errorf("set times of %s: %w", dst, err)
+		return fmt.Errorf("set times: %w", err)
 	}
 	return nil
 }
@@ -379,36 +433,27 @@ func copyFile(src, dst string) error {
 
 // --- hashing a file tree --------------------------------------------------
 
-// TreeHasher computes the hash of a file tree: for every entry its path,
-// type, permission bits, owner and group as the world sees them, size,
-// modification time, link target or device number, and for regular files
-// the SHA-256 of the content. Two trees with the same hash look the same to
-// anything running in the world.
+// hashTree computes the hash of a file tree: for every entry its name and
+// place in the tree, type, permission bits, owner and group as the world
+// sees them, size, modification time, link target or device number, the
+// extended attributes a world can see, and for regular files the SHA-256 of
+// the content. Two trees with the same hash look the same to anything
+// running in the world, with one exception: which names are hard links to
+// the same file is not part of it.
 //
-// The tree is read through an os.Root, so a symbolic link inside it can
-// never lead the walk out of it.
+// No symbolic link is followed, so nothing inside the tree can lead the walk
+// out of it, and the tree may be of any shape: see walk.go.
 func hashTree(dir string) (string, int, error) {
-	root, err := os.OpenRoot(dir)
+	c, err := openCursor(dir)
 	if err != nil {
 		return "", 0, err
 	}
-	defer root.Close()
+	defer c.close()
 
 	h := sha256.New()
-	out := bufio.NewWriter(h)
+	out := bufio.NewWriterSize(h, 64<<10)
 	count := 0
-	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		info, err := root.Lstat(path)
-		if err != nil {
-			return err
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return fmt.Errorf("%s: no stat data", path)
-		}
+	entry := func(path, name string, st *syscall.Stat_t) error {
 		count++
 		var extra string
 		var size int64
@@ -419,14 +464,14 @@ func hashTree(dir string) (string, int, error) {
 		case syscall.S_IFREG:
 			kind = 'f'
 			size = st.Size
-			sum, err := hashFile(root, path)
+			sum, err := hashFile(path)
 			if err != nil {
 				return err
 			}
 			extra = sum
 		case syscall.S_IFLNK:
 			kind = 'l'
-			target, err := root.Readlink(path)
+			target, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
@@ -442,11 +487,42 @@ func hashTree(dir string) (string, int, error) {
 		case syscall.S_IFSOCK:
 			kind = 's'
 		}
-		fmt.Fprintf(out, "%q %c %o %d %d %d %d.%09d %q\n", path, kind, st.Mode&0o7777,
-			int64(st.Uid)-IDBase, int64(st.Gid)-IDBase, size, st.Mtim.Sec, st.Mtim.Nsec, extra)
-		return nil
-	})
-	if err != nil {
+		attrs, err := visibleXattrs(path)
+		if err != nil {
+			return err
+		}
+		// A directory's line is followed by the lines of what is in it and
+		// then by a closing line, so the names alone place every entry.
+		_, err = fmt.Fprintf(out, "%c %q %o %d %d %d %d.%09d %q %q\n", kind, name, st.Mode&0o7777,
+			int64(st.Uid)-IDBase, int64(st.Gid)-IDBase, size, st.Mtim.Sec, st.Mtim.Nsec, extra, attrs)
+		return err
+	}
+
+	var top syscall.Stat_t
+	if err := syscall.Fstat(c.fd, &top); err != nil {
+		return "", 0, err
+	}
+	if err := entry(dir, ".", &top); err != nil {
+		return "", 0, err
+	}
+	w := &treeWalk{a: c}
+	w.visit = func(_ *treeWalk, name string, st, _ *syscall.Stat_t) (descent, error) {
+		if err := entry(c.at(name), name, st); err != nil {
+			return skip, err
+		}
+		if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+			return intoA, nil
+		}
+		return skip, nil
+	}
+	w.leave = func(*treeWalk, string, *syscall.Stat_t) error {
+		_, err := out.WriteString(")\n")
+		return err
+	}
+	if err := w.run(); err != nil {
+		return "", 0, fmt.Errorf("hash %s: %w", dir, err)
+	}
+	if _, err := out.WriteString(")\n"); err != nil {
 		return "", 0, err
 	}
 	if err := out.Flush(); err != nil {
@@ -455,8 +531,39 @@ func hashTree(dir string) (string, int, error) {
 	return hex.EncodeToString(h.Sum(nil)), count, nil
 }
 
-func hashFile(root *os.Root, path string) (string, error) {
-	f, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+// visibleXattrs returns the extended attributes of a file that a world can
+// see, as one string: name and value pairs in order of name. Attributes in
+// the "trusted" namespace are left out; a world can neither read nor set
+// them, and the overlay keeps its own bookkeeping there.
+func visibleXattrs(path string) (string, error) {
+	names, err := sysx.Llistxattr(path)
+	if err != nil {
+		if errors.Is(err, syscall.ENOTSUP) {
+			return "", nil
+		}
+		return "", fmt.Errorf("list attributes: %w", err)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, name := range names {
+		if strings.HasPrefix(name, "trusted.") {
+			continue
+		}
+		v, err := sysx.Lgetxattr(path, name)
+		if err != nil {
+			if errors.Is(err, syscall.ENODATA) || errors.Is(err, syscall.ENOTSUP) {
+				continue
+			}
+			return "", fmt.Errorf("read attribute %s: %w", name, err)
+		}
+		fmt.Fprintf(&b, "%q=%x;", name, v)
+	}
+	return b.String(), nil
+}
+
+func hashFile(path string) (string, error) {
+	// Never block on something that is not a plain file after all.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
