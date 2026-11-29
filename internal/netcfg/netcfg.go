@@ -195,3 +195,53 @@ func NewTap(name string) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(fd), "tap:"+name), nil
 }
+
+// NewNamespace makes a new network namespace, runs fn inside it on a fresh
+// OS thread, and returns a descriptor that keeps the namespace. Sockets and
+// devices created by fn belong to the namespace and keep working after fn
+// returns. Nothing else is ever in it: no process, and after fn no thread.
+//
+// As in InNamespace the thread is never returned to the Go scheduler.
+func NewNamespace(fn func() error) (*os.File, error) {
+	type result struct {
+		ns  *os.File
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		// Deliberately not unlocked.
+		runtime.LockOSThread()
+		if err := syscall.Unshare(syscall.CLONE_NEWNET); err != nil {
+			done <- result{nil, fmt.Errorf("new network namespace: %w", err)}
+			return
+		}
+		ns, err := os.Open("/proc/thread-self/ns/net")
+		if err != nil {
+			done <- result{nil, err}
+			return
+		}
+		if err := fn(); err != nil {
+			ns.Close()
+			done <- result{nil, err}
+			return
+		}
+		done <- result{ns, nil}
+	}()
+	r := <-done
+	return r.ns, r.err
+}
+
+// DisableIPv6 turns IPv6 off for every interface, present and future, of the
+// calling thread's network namespace.
+func DisableIPv6() error {
+	for _, name := range []string{"all", "default"} {
+		if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+name+"/disable_ipv6", []byte("1"), 0); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// A kernel without IPv6.
+				return nil
+			}
+			return fmt.Errorf("disable IPv6 (%s): %w", name, err)
+		}
+	}
+	return nil
+}

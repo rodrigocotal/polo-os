@@ -93,6 +93,10 @@ type Options struct {
 	// may be nil.
 	RunFiles func(world string) map[string]RunFile
 	Log      *log.Logger
+	// Isolation is IsolationNamespace (the default) or IsolationMicroVM,
+	// and VM is what the second needs.
+	Isolation string
+	VM        *MicroVM
 	// Alert tells the owner about something that needs their attention. It
 	// may be nil.
 	Alert func(world, kind, reason string)
@@ -231,6 +235,7 @@ func NewManager(opts Options) (*Manager, error) {
 		// A mount left by a polod that did not shut down cleanly.
 		unmountAll(w.rootDir())
 		unmountAll(w.lowerViewDir())
+		unmountTree(w.vmDir())
 		// And whatever it was in the middle of.
 		if err := m.recoverWorld(w); err != nil {
 			return nil, err

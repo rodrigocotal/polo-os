@@ -12,21 +12,22 @@ import (
 // boundary, so a command's standard streams travel on its connection too.
 // Everything is a frame: one byte of type, four bytes of length, payload.
 //
-//	host -> guest   'q' the Request (first frame of every connection)
+//	host -> guest   'q' the Request (first frame of every connection):
+//	                    "config", "exec" or "signal"
 //	                'd' data for the command's standard input
 //	                'e' end of standard input
-//	                'k' a signal for the command (a Request with Signal set)
 //	guest -> host   'p' a Reply: "ready", "fatal", "started", "error", "done"
 //	                'o' data from the command's standard output
 //	                'r' data from its standard error
 //	                'x' the Reply "exit": the command has ended
 //
-// If the host closes a command's connection the init kills the command.
+// A signal for a running command is a request on a connection of its own,
+// naming the command by the id of its "exec". If the host closes a
+// command's connection the init kills the command.
 const (
 	FrameRequest  = 'q'
 	FrameStdin    = 'd'
 	FrameStdinEOF = 'e'
-	FrameSignal   = 'k'
 	FrameReply    = 'p'
 	FrameStdout   = 'o'
 	FrameStderr   = 'r'

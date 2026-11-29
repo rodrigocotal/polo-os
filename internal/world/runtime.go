@@ -42,10 +42,12 @@ func allCaps() []uintptr {
 // running is the live part of a started world.
 type running struct {
 	pid    int
-	conn   *net.UnixConn // control socket to the world's init
+	conn   *net.UnixConn // control socket to the world's init; nil for a VM
 	cgroup string
-	done   chan struct{} // closed when the init has exited
+	done   chan struct{} // closed when the init, or the VM monitor, has exited
 	netUp  bool
+	// vm is set when the world is a VM; see microvm.go.
+	vm *vmRun
 
 	sendMu sync.Mutex
 
@@ -96,6 +98,18 @@ func (w *World) startLocked() (err error) {
 		return err
 	}
 	defer cgroupDir.Close()
+	if m.opts.Isolation == IsolationMicroVM {
+		run := &running{cgroup: cgroup, done: make(chan struct{}), waiters: map[uint64]*execWaiter{}}
+		if err := w.startVM(run, cgroupDir); err != nil {
+			w.teardown(run)
+			return err
+		}
+		w.mu.Lock()
+		w.run = run
+		w.mu.Unlock()
+		go w.watch(run, "the world's VM ended")
+		return nil
+	}
 	// The control channel: a pair of sequenced-packet sockets. One end goes
 	// to the init, the other stays here.
 	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
@@ -177,17 +191,7 @@ func (w *World) startLocked() (err error) {
 	}()
 	go run.readLoop()
 
-	cfg := worldinit.Config{Root: w.rootDir(), Hostname: w.meta.Name, RunFiles: map[string]worldinit.RunFile{}}
-	info, _ := json.Marshal(map[string]any{
-		"world": w.meta.Name, "kind": w.meta.Kind, "parent": w.meta.Parent,
-		"gate": "http://" + GateHost, "proxy": fmt.Sprintf("http://%s:%d", GateHost, ProxyPort),
-	})
-	cfg.RunFiles["polod/world.json"] = worldinit.RunFile{Content: string(info) + "\n", Mode: 0o644}
-	if m.opts.RunFiles != nil {
-		for name, f := range m.opts.RunFiles(w.meta.Name) {
-			cfg.RunFiles[name] = worldinit.RunFile{Content: f.Content, Mode: f.Mode}
-		}
-	}
+	cfg := worldinit.Config{Root: w.rootDir(), Hostname: w.meta.Name, RunFiles: w.runFiles()}
 	if err := run.send(worldinit.Request{Op: "config", Config: &cfg}, nil); err != nil {
 		return fmt.Errorf("configure init of %s: %w", w.meta.Name, err)
 	}
@@ -243,20 +247,22 @@ func (w *World) startLocked() (err error) {
 	w.run = run
 	w.mu.Unlock()
 
-	// If the init dies by itself, the world is stopped.
-	go func() {
-		<-run.done
-		w.op.Lock()
-		defer w.op.Unlock()
-		w.mu.Lock()
-		current := w.run == run
-		w.mu.Unlock()
-		if current {
-			w.teardown(run)
-			m.record("world.stop", w.meta.Name, map[string]any{"reason": "the world's init exited"})
-		}
-	}()
+	go w.watch(run, "the world's init exited")
 	return nil
+}
+
+// watch stops a world whose init, or whose VM, ends by itself.
+func (w *World) watch(run *running, reason string) {
+	<-run.done
+	w.op.Lock()
+	defer w.op.Unlock()
+	w.mu.Lock()
+	current := w.run == run
+	w.mu.Unlock()
+	if current {
+		w.teardown(run)
+		w.m.record("world.stop", w.meta.Name, map[string]any{"reason": reason})
+	}
 }
 
 // Stop ends every process of a world and unmounts its root.
@@ -309,8 +315,13 @@ func (w *World) teardown(run *running) {
 	case <-time.After(15 * time.Second):
 		w.m.opts.Log.Printf("world %s: init did not exit after SIGKILL", w.meta.Name)
 	}
-	run.conn.Close()
+	if run.conn != nil {
+		run.conn.Close()
+	}
 	run.failAll()
+	if run.vm != nil {
+		run.vm.release()
+	}
 	removeCgroup(run.cgroup)
 	unmountAll(w.rootDir())
 }
@@ -478,6 +489,9 @@ func (m *Manager) Exec(ctx context.Context, name string, req ExecRequest) (ExecR
 	dir := req.Dir
 	if dir == "" {
 		dir = "/root"
+	}
+	if run.vm != nil {
+		return m.execVM(ctx, name, run, req, dir)
 	}
 
 	// Three pipes carry the standard streams. The world gets one end of

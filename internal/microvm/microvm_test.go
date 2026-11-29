@@ -67,14 +67,25 @@ func TestVerifyRejectsAnythingButThePinnedFiles(t *testing.T) {
 	if _, err := p.Verify(dir, "riscv64"); err == nil {
 		t.Fatal("an architecture without pins passed")
 	}
+	// The same holds for the check polod itself makes before it runs
+	// anything.
+	if _, err := p.Load(dir, "amd64"); err == nil {
+		t.Fatal("files with the right names and the wrong content were loaded for use")
+	}
+	if _, err := p.Load(t.TempDir(), "amd64"); err == nil {
+		t.Fatal("an empty directory was loaded for use")
+	}
+	if _, err := p.Load(dir, "riscv64"); err == nil {
+		t.Fatal("an architecture without pins was loaded for use")
+	}
 	_ = runtime.GOARCH
 }
 
 func TestInitramfsRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	mods := []string{filepath.Join(dir, "b.ko.zst"), filepath.Join(dir, "a.ko.zst")}
-	os.WriteFile(mods[0], []byte("module b, with an odd length!"), 0o644)
-	os.WriteFile(mods[1], bytes.Repeat([]byte{0xab}, 4096), 0o644)
+	mods := []Module{
+		{Name: "b.ko.zst", Data: []byte("module b, with an odd length!")},
+		{Name: "a.ko.zst", Data: bytes.Repeat([]byte{0xab}, 4096)},
+	}
 	init := bytes.Repeat([]byte("init"), 1001)
 	img, err := BuildInitramfs(init, mods)
 	if err != nil {
@@ -103,5 +114,15 @@ func TestInitramfsRoundTrip(t *testing.T) {
 	again, _ := BuildInitramfs(init, mods)
 	if !bytes.Equal(img, again) {
 		t.Fatal("two builds of the same initramfs differ")
+	}
+	// The load order is the order given, not the order of the names.
+	if string(got["modules/order"]) != "b.ko.zst\na.ko.zst\n" {
+		t.Fatalf("load order: %q", got["modules/order"])
+	}
+	// A module cannot name its way out of /modules or replace the list.
+	for _, name := range []string{"", "../init", "x/y.ko", "order"} {
+		if _, err := BuildInitramfs(init, []Module{{Name: name, Data: []byte("x")}}); err == nil {
+			t.Errorf("a module named %q was accepted", name)
+		}
 	}
 }

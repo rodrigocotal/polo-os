@@ -136,6 +136,77 @@ func (p *Pins) Verify(dir, arch string) (*Assets, error) {
 	return a, nil
 }
 
+// Module is one kernel module of the guest: its file name and its bytes.
+type Module struct {
+	Name string
+	Data []byte
+}
+
+// Loaded are the pinned files, read and checked. What polod runs is these
+// bytes, whatever happens afterwards to the files they were read from.
+type Loaded struct {
+	Hypervisor []byte
+	Kernel     []byte
+	// Modules are in load order.
+	Modules []Module
+	// Details describe the files for the record.
+	Details map[string]any
+}
+
+// readChecked reads a file and checks the SHA-256 of what was read.
+func readChecked(path, want string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("microVM mode: %w (run \"make microvm\" to fetch the pinned hypervisor and guest kernel)", err)
+	}
+	sum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sum[:]); got != want {
+		return nil, fmt.Errorf("microVM mode: %s has SHA-256 %s, the pin is %s", path, got, want)
+	}
+	return data, nil
+}
+
+// Load reads the pinned files from the directory for arch and checks each
+// against its pin. polod runs nothing as a hypervisor or a guest kernel
+// that has not passed this check.
+func (p *Pins) Load(dir, arch string) (*Loaded, error) {
+	if !p.Supported(arch) {
+		return nil, fmt.Errorf("microVM mode has no pinned hypervisor and kernel for %s", arch)
+	}
+	l := &Loaded{Details: map[string]any{
+		"hypervisor": p.Hypervisor.Name + " " + p.Hypervisor.Version, "hypervisor_sha256": p.Hypervisor.Binaries[arch].SHA256,
+		"kernel": p.Kernel.Release,
+	}}
+	var err error
+	if l.Hypervisor, err = readChecked(filepath.Join(dir, HypervisorFile), p.Hypervisor.Binaries[arch].SHA256); err != nil {
+		return nil, err
+	}
+	pinned := map[string]File{}
+	for _, f := range p.Kernel.Arches[arch].Files {
+		pinned[filepath.Base(f.As)] = f
+	}
+	kernel, ok := pinned["vmlinuz"]
+	if !ok {
+		return nil, fmt.Errorf("microvm pins name no kernel image for %s", arch)
+	}
+	if l.Kernel, err = readChecked(filepath.Join(dir, filepath.FromSlash(kernel.As)), kernel.SHA256); err != nil {
+		return nil, err
+	}
+	l.Details["kernel_sha256"] = kernel.SHA256
+	for _, name := range p.Kernel.Modules {
+		f, ok := pinned[name]
+		if !ok {
+			return nil, fmt.Errorf("microvm pins: module %s is not among the pinned files", name)
+		}
+		data, err := readChecked(filepath.Join(dir, filepath.FromSlash(f.As)), f.SHA256)
+		if err != nil {
+			return nil, err
+		}
+		l.Modules = append(l.Modules, Module{Name: name, Data: data})
+	}
+	return l, nil
+}
+
 // FileSHA256 returns the SHA-256 of a file.
 func FileSHA256(path string) (string, error) {
 	f, err := os.Open(path)

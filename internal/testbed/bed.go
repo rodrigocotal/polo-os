@@ -22,6 +22,9 @@ type Bed struct {
 	Dir       string // tmpfs that holds all state of this run
 	BinDir    string // built binaries
 	RootfsDir string // directory with the pinned base image tarball
+	// MicroVMDir is set when the daemons of this run use microVM mode: the
+	// directory with the pinned hypervisor and guest kernel.
+	MicroVMDir string
 
 	// The outside, started by StartOutside.
 	DNS  *DNS
@@ -135,6 +138,9 @@ func (d *Daemon) environ() []string {
 	}
 	if d.Bed.RootfsDir != "" {
 		env = append(env, "POLO_ROOTFS_DIR="+d.Bed.RootfsDir)
+	}
+	if d.Bed.MicroVMDir != "" {
+		env = append(env, "POLO_ISOLATION=microvm", "POLO_MICROVM_DIR="+d.Bed.MicroVMDir)
 	}
 	if d.Bed.CA != nil {
 		// polod trusts the fake services' authority the way a host trusts

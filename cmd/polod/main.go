@@ -40,6 +40,14 @@ func main() {
 			// process of a world, inside the world's namespaces.
 			worldinit.Main()
 			return
+		case worldinit.FSArg:
+			// In microVM mode: the launcher of a world's file server.
+			worldinit.FSMain()
+			return
+		case worldinit.VMMArg:
+			// In microVM mode: the launcher of a world's VM monitor.
+			worldinit.VMMMain()
+			return
 		case "help", "--help", "-h":
 			fmt.Println("usage: polod            run the daemon (configured by POLO_ environment variables)")
 			fmt.Println("       polod version")

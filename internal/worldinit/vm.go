@@ -116,7 +116,7 @@ func VMMain() {
 	conn.Close()
 	say("ready")
 
-	v := &vmInit{waiters: map[int]chan syscall.WaitStatus{}}
+	v := &vmInit{waiters: map[int]chan syscall.WaitStatus{}, pids: map[uint64]int{}}
 	go v.reap()
 	for {
 		conn, err := acceptHost(listener)
@@ -304,6 +304,8 @@ func setupDevVM() error {
 type vmInit struct {
 	mu      sync.Mutex
 	waiters map[int]chan syscall.WaitStatus
+	// pids maps the id polod gave a running command to its process.
+	pids map[uint64]int
 }
 
 // reap collects every child of pid 1 and tells whoever started it.
@@ -344,11 +346,17 @@ func (v *vmInit) handle(conn *os.File) {
 	switch req.Op {
 	case "exec":
 		v.exec(conn, req)
-	case "sync":
-		// Before a checkpoint: what the guest still holds in memory for
-		// its files goes to the host.
-		syscall.Sync()
-		WriteJSONFrame(conn, FrameReply, Reply{Op: "done"})
+	case "signal":
+		// A signal for a command comes on a connection of its own, so that
+		// it arrives whatever the command's own connection is busy with.
+		v.mu.Lock()
+		pid, ok := v.pids[req.ID]
+		v.mu.Unlock()
+		if ok && req.Signal > 0 && req.Signal < 65 {
+			// The command leads its own session and process group.
+			syscall.Kill(-pid, syscall.Signal(req.Signal))
+		}
+		WriteJSONFrame(conn, FrameReply, Reply{Op: "done", ID: req.ID})
 	default:
 		WriteJSONFrame(conn, FrameReply, Reply{Op: "error", Error: "unknown request"})
 	}
@@ -413,6 +421,7 @@ func (v *vmInit) exec(conn *os.File, req Request) {
 	})
 	if err == nil {
 		v.waiters[proc.Pid] = exited
+		v.pids[req.ID] = proc.Pid
 	}
 	v.mu.Unlock()
 	closeAll([]*os.File{stdinR, stdoutW, stderrW})
@@ -464,17 +473,14 @@ func (v *vmInit) exec(conn *os.File, req Request) {
 				stdinW.Write(payload)
 			case FrameStdinEOF:
 				stdinW.Close()
-			case FrameSignal:
-				var sig Request
-				if json.Unmarshal(payload, &sig) == nil && sig.Signal > 0 && sig.Signal < 65 {
-					// The command leads its own session and process group.
-					syscall.Kill(-pid, syscall.Signal(sig.Signal))
-				}
 			}
 		}
 	}()
 
 	ws := <-exited
+	v.mu.Lock()
+	delete(v.pids, req.ID)
+	v.mu.Unlock()
 	// The command has ended. Something it left running may still hold its
 	// output open; that is given a moment and then no longer waited for.
 	drained := make(chan struct{})

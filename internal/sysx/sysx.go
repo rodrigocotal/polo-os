@@ -16,6 +16,10 @@ const (
 	AtSymlinkNofollow = 0x100
 )
 
+// OPath is O_PATH: open a name without opening the file behind it. The
+// value is the same on amd64 and arm64.
+const OPath = 0x200000
+
 // Lutimes sets the access and modification times of path. If path is a
 // symbolic link, the link itself is changed.
 func Lutimes(path string, atime, mtime syscall.Timespec) error {

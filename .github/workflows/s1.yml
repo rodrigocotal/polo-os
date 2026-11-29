@@ -36,7 +36,7 @@ jobs:
           /usr/libexec/virtiofsd --version
       - name: build and fetch
         run: make build rootfs microvm
-      - name: probe under strace
+      - name: lifecycle in microVM mode
         run: |
-          sudo -E env "PATH=$PATH" S1_STRACE=1 go test -count=1 -v -timeout 10m -run 'TestS1Probe_' ./test/acceptance/ > /tmp/probe.out 2>&1 || true
-          grep -E '^\s+(CALLS|PATH|HEAD) |asked the kernel|^(---|ok|FAIL|PASS)' /tmp/probe.out | cut -c1-260 | tail -n 900
+          sudo -E env "PATH=$PATH" POLO_TEST_ISOLATION=microvm go test -count=1 -v -timeout 20m -run 'TestWorlds_' ./test/acceptance/ > /tmp/out.txt 2>&1 || true
+          cut -c1-400 /tmp/out.txt | tail -n 450

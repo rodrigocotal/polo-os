@@ -47,6 +47,8 @@ type Request struct {
 	Op string `json:"op"` // "config", "exec", "signal"
 
 	Config *Config `json:"config,omitempty"`
+	// Host is the configuration of one of the launchers in host.go.
+	Host *HostConfig `json:"host,omitempty"`
 
 	// exec: the standard streams arrive as three file descriptors with the
 	// message.

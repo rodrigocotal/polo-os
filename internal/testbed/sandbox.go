@@ -24,6 +24,7 @@ const (
 	envDir    = "POLO_TESTBED_DIR"
 	envBin    = "POLO_TESTBED_BIN"
 	envRootfs = "POLO_TESTBED_ROOTFS"
+	envVM     = "POLO_TESTBED_MICROVM"
 )
 
 // Options tell Enter what the sandboxed program needs.
@@ -34,6 +35,9 @@ type Options struct {
 	// RootfsDir holds the pinned base image tarball. It may be empty for
 	// programs that start no world.
 	RootfsDir string
+	// MicroVMDir, when set, makes every polod of the run use microVM mode,
+	// with the pinned hypervisor and guest kernel from this directory.
+	MicroVMDir string
 }
 
 // Inside reports whether the program is already running in the sandbox.
@@ -69,6 +73,7 @@ func Run(opts Options) int {
 		envDir+"="+dir,
 		envBin+"="+opts.BinDir,
 		envRootfs+"="+opts.RootfsDir,
+		envVM+"="+opts.MicroVMDir,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWNS | syscall.CLONE_NEWNET | syscall.CLONE_NEWPID |
@@ -116,9 +121,10 @@ func setupInside() (*Bed, error) {
 		return nil, fmt.Errorf("sethostname: %w", err)
 	}
 	bed := &Bed{
-		Dir:       dir,
-		BinDir:    os.Getenv(envBin),
-		RootfsDir: os.Getenv(envRootfs),
+		Dir:        dir,
+		BinDir:     os.Getenv(envBin),
+		RootfsDir:  os.Getenv(envRootfs),
+		MicroVMDir: os.Getenv(envVM),
 	}
 	if err := bed.setupNetwork(); err != nil {
 		return nil, err

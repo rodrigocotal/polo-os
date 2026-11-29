@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"sort"
 	"strings"
@@ -27,10 +26,9 @@ type cpioEntry struct {
 	data []byte
 }
 
-// BuildInitramfs returns an initramfs with init as /init and the module
-// files under /modules, with their base names, in the order they are to be
-// loaded.
-func BuildInitramfs(init []byte, modules []string) ([]byte, error) {
+// BuildInitramfs returns an initramfs with init as /init and the modules
+// under /modules, in the order they are to be loaded.
+func BuildInitramfs(init []byte, modules []Module) ([]byte, error) {
 	entries := []cpioEntry{
 		{name: "dev", mode: 0o040755},
 		{name: "proc", mode: 0o040555},
@@ -43,12 +41,11 @@ func BuildInitramfs(init []byte, modules []string) ([]byte, error) {
 	// The init loads the modules in the order this file lists them.
 	var order strings.Builder
 	for _, m := range modules {
-		data, err := os.ReadFile(m)
-		if err != nil {
-			return nil, err
+		if m.Name == "" || m.Name != path.Base(m.Name) || m.Name == "order" {
+			return nil, fmt.Errorf("bad module name %q", m.Name)
 		}
-		entries = append(entries, cpioEntry{name: path.Join(strings.TrimPrefix(ModuleDir, "/"), path.Base(m)), mode: 0o100644, data: data})
-		order.WriteString(path.Base(m) + "\n")
+		entries = append(entries, cpioEntry{name: path.Join(strings.TrimPrefix(ModuleDir, "/"), m.Name), mode: 0o100644, data: m.Data})
+		order.WriteString(m.Name + "\n")
 	}
 	entries = append(entries, cpioEntry{name: path.Join(strings.TrimPrefix(ModuleDir, "/"), "order"), mode: 0o100644, data: []byte(order.String())})
 	// Directories before what is in them.
