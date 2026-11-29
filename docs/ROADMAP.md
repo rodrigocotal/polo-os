@@ -24,12 +24,36 @@ in this slice:
 - **S1. MicroVM mode.** One microVM per world with Firecracker or Cloud
   Hypervisor, selected by `POLO_ISOLATION=microvm`, passing the same
   acceptance criteria as namespace mode. This is the production boundary.
-  It needs `/dev/kvm`; `docs/STATUS.md` says whether it was built.
+  It needs `/dev/kvm`. Built, with Cloud Hypervisor, for amd64:
+  `docs/DESIGN.md`, section 4.7. What it leaves for later is listed below.
 - **S2. MCP.** Serve the agent API as an MCP server as well, following the
   current MCP specification. Built: `docs/DESIGN.md`, section 10.1. What it
   leaves for later is listed below.
 
 ## After slice 1
+
+Left out of microVM mode (S1), on purpose or for want of a machine to test
+on:
+
+- arm64. The hypervisor has an arm64 build and Ubuntu an arm64 kernel, but
+  there are no pins for them and nothing here was run on such a host.
+- A system-call filter and a file system of its own for the file server's
+  launcher, so that a `virtiofsd` that escaped its own confinement would
+  find no host files at all. Today it would find what an unprivileged user
+  can read.
+- A pinned `virtiofsd`, built from source or taken from a pinned package,
+  instead of whatever the host has.
+- Resource limits on a world's cgroup, and a VM size per world instead of
+  one size for all.
+- Snapshots of a VM's memory, so that a checkpoint could include running
+  processes and a rollback would not restart the world.
+- A leaner guest: a kernel built for the purpose instead of a distribution
+  kernel with four modules, and a start time well under a second.
+- A second hypervisor. The design does not depend on Cloud Hypervisor beyond
+  `internal/world/microvm.go`: Firecracker has no virtio-fs, so a world's
+  files would have to reach its VM some other way.
+- Running the demo and the whole acceptance suite in microVM mode on more
+  than one kind of host.
 
 Left out of the MCP endpoint (S2), on purpose:
 

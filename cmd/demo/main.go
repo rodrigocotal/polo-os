@@ -255,7 +255,12 @@ func (s *script) setup() error {
 		conn.Close()
 	}
 	s.check(err != nil, "this demo is offline: from where polod runs, a connection to a public address fails")
-	s.owner("status")
+	status := s.owner("status")
+	if bed.MicroVMDir != "" {
+		// The same story either way; this run tells it with every world a
+		// virtual machine, and says so.
+		s.check(strings.Contains(status, "isolation microvm"), "polod runs in microVM mode: every world in this demo is a virtual machine")
+	}
 	s.owner("policy", "set", policy)
 	fmt.Printf("  owner$ polo vault put mail-token --host %s   (the value is typed, not shown)\n", testbed.MailHost)
 	if res := s.d.OwnerInput(s.secret+"\n", "vault", "put", "mail-token", "--host", testbed.MailHost); res.Code != 0 {

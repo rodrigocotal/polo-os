@@ -47,7 +47,8 @@ microvm:
 
 # On a machine with KVM, A16 runs A4 to A14 again with every world a VM, so check
 # fetches what that needs. Without KVM nothing more is downloaded and A16 is SKIPPED.
-CHECK_MICROVM := $(if $(wildcard /dev/kvm),microvm,)
+# MicroVM mode has pins for amd64 only; elsewhere A16 itself says what is missing.
+CHECK_MICROVM := $(if $(and $(wildcard /dev/kvm),$(filter amd64,$(HOSTARCH))),microvm,)
 
 # check must run as root: the acceptance tests create namespaces, overlay mounts and
 # network interfaces. Nothing is skipped when root is missing; the run fails instead.

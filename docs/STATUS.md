@@ -9,10 +9,16 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 - Go 1.27.4 (the current stable release), `CGO_ENABLED=0`, standard library
   only. The VM came with Go 1.24.7; `go.mod` names the 1.27.4 toolchain and
   the `go` command fetched it from the Go module mirror.
-- `/dev/kvm` is absent, so the microVM stretch goal (S1, A16) cannot run here.
+- `/dev/kvm` is absent, so microVM mode (S1) cannot run here and A16 is
+  SKIPPED here.
 - The `check` workflow also runs `make check` from a clean checkout on
-  GitHub's Ubuntu 24.04 runner for every push. That machine has `/dev/kvm`,
-  which changes the result for A16; see `docs/BLOCKERS.md`.
+  GitHub's Ubuntu 24.04 runner for every push (x86_64, kernel 7.0, 4 CPUs,
+  KVM nested in a cloud VM). That machine has `/dev/kvm`: it is where
+  microVM mode was built against and where A16 runs. See `docs/BLOCKERS.md`
+  for what follows from not having it on the build machine.
+- `virtiofsd` 1.10.0 from Ubuntu's packages was installed on the build
+  machine to try the file server's sandbox without a VM. It is listed in
+  `.devcontainer/Dockerfile`.
 - The kernel has no IPv6. IPv6 address rules are covered by unit tests on the
   address classifier, not by live connections.
 
@@ -30,7 +36,7 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M7 Connectors, outbox, journal | done |
 | M8 Agent API and demo | done |
 | M9 Close out | done |
-| S1 MicroVM mode | not built: `/dev/kvm` is absent on the build machine |
+| S1 MicroVM mode | built: for amd64 hosts with KVM, with Cloud Hypervisor; tested on the `check` workflow's machine, because the build machine has no `/dev/kvm` |
 | S2 MCP | built: the agent API is also served as an MCP server, at `http://gate.polo.internal/mcp` |
 
 ### M0 Repository
@@ -436,11 +442,10 @@ is only visible to someone who kept a later head.
 
 **Cut, and why.**
 
-- **S1, microVM mode, was not built.** The build machine has no `/dev/kvm`,
-  so it could not have been run or tested there. A16 is therefore SKIPPED
-  here, as the brief provides. On a machine that does have `/dev/kvm`, A16 is
-  reported as FAIL, because the production boundary is missing and a skip
-  would hide that. `docs/BLOCKERS.md` has the evidence and the open question.
+- **S1, microVM mode, was not part of this milestone.** The build machine
+  has no `/dev/kvm`, so at this point it had not been built, A16 was SKIPPED
+  here and FAIL on machines with `/dev/kvm`. It was built afterwards on a
+  machine that has KVM; see the section S1 below.
 - **S2, the agent API as an MCP server, was not part of this milestone.** It
   is additive and was left for after the required criteria. It was built
   next; see the section S2 below.
@@ -453,6 +458,85 @@ is only visible to someone who kept a later head.
   M2 were written in the main session on its strongest model, with tests
   first and with each property checked by breaking the code on purpose, but
   they have not had a review by a second reader.
+
+### S1 MicroVM mode
+
+Stretch goal S1: microVM mode with Firecracker or Cloud Hypervisor, selected
+by `POLO_ISOLATION=microvm`, passing the same criteria. The owner of this
+repository chose Cloud Hypervisor (it has virtio-fs, so a world's files can
+stay what they are on the host) and approved its binary as a third pinned
+download. The machine this slice was written on has no `/dev/kvm`, so every
+run of this mode happened on the `check` workflow's machine: first on a
+scratch branch, `claude/poloos-s1-wip`, which the owner allowed for that
+purpose, and then on the working branch.
+
+**Built.**
+
+- `internal/microvm`: the pins (Cloud Hypervisor v55.0; the Ubuntu 24.04
+  kernel 6.8.0-31 and four of its modules, from two Ubuntu packages) and the
+  builder of the guest's initramfs. `tools/fetchrootfs -microvm` and `make
+  microvm` download and verify them; the packages are also checked against
+  Ubuntu's package index.
+- `internal/worldinit/vm.go`: the init of a world's VM. It is `polod`'s own
+  binary run as `/init`: it loads the modules, mounts the world's files as
+  the root, builds `/proc`, `/dev` and `/run`, and gives up the same things
+  as the init of a namespace world. `internal/worldinit/frame.go` and
+  `internal/vsock`: the channel between `polod` and that init.
+- `internal/worldinit/host.go`: the launchers of the two host processes a VM
+  world has. The VM monitor gets one unprivileged id, no capability in any
+  set, an empty network namespace and a file system of six entries. The file
+  server gets the world's own unprivileged ids, the capabilities a file
+  server needs and no others, and an empty network namespace.
+- `internal/world/microvm.go`: starting, stopping and running commands in a
+  world that is a VM; the link (a tap device in a network namespace no
+  process is in, with `polod`'s two listening sockets); `internal/netcfg`
+  gained what that needs. Checkpoint, rollback, fork, diff, merge and
+  recovery are unchanged code: a world's files are the same layers on the
+  host in both modes.
+- `internal/daemon/microvm.go`: what `polod` checks before the first world
+  starts in this mode (KVM, the pinned files against their checksums, the
+  file server), its own copies of the checked files, and the `microvm.ready`
+  entry in the record. `polod` asked for this mode never falls back to
+  namespaces.
+- A16, as the brief defines it: `TestA16_MicroVM` runs every acceptance test
+  of A4 to A14, unchanged, a second time in a sandbox where every `polod`
+  runs in microVM mode, and passes only if all of them pass and none is
+  skipped. Where a test looks at a world from the host, it asserts what must
+  hold in this mode: that the world's two host processes are the only ones,
+  that the monitor holds no capability and the file server only its own,
+  that both run under `no_new_privs`, a system-call filter and namespaces of
+  their own, that neither can name a host file or `polod`'s state, that
+  neither has a network, and that the guest's only route is its link to the
+  gate.
+- `make check` fetches the pinned files on a machine with `/dev/kvm` and
+  nowhere else. `make demo ISOLATION=microvm` runs the demo in this mode.
+  The `check` workflow installs `virtiofsd`.
+
+**Cut, and why.**
+
+- **amd64 only.** There are no pins for arm64 and nothing was run there. On
+  an arm64 host `polod` refuses the mode, and on an arm64 host with KVM A16
+  fails, as it should for a mode that is not built there.
+- **It cannot be run where it was written.** No `/dev/kvm` on the build
+  machine: A16 is SKIPPED there, as the brief provides, and every result for
+  this mode comes from the `check` workflow's machine (Ubuntu 24.04, kernel
+  7.0, KVM nested in a cloud VM). It was not run on bare metal or on any
+  other host.
+- **`virtiofsd` is the host's package, not pinned.** It was built and tested
+  with 1.10.0 from Ubuntu 24.04. The record says which binary ran.
+- **The file server's launcher leaves the host's file tree in its mount
+  namespace.** `virtiofsd` confines itself to the world's files and filters
+  its own system calls; a launcher that gave it a file system of its own,
+  as the monitor has, is on the roadmap.
+- **One VM size for all worlds, and no resource limits**, as in namespace
+  mode.
+- **No memory snapshots.** A checkpoint is of files; a rollback restarts
+  the VM.
+- **A distribution kernel as guest.** It boots in about a second. A kernel
+  built for the purpose would be smaller and faster and is not something
+  this slice may download or build.
+- **The S2 tests run in namespace mode only.** A16 is A4 to A14; the MCP
+  endpoint is the same code in both modes.
 
 ### S2 MCP
 

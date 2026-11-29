@@ -179,3 +179,114 @@ func TestWorlds_ExecReportsExitStatusAndOutput(t *testing.T) {
 		t.Fatal("a stopped world ran a command")
 	}
 }
+
+// A world is its files, and the files are the same on the host whichever
+// way the world is run. So a world made by a polod in one isolation mode is
+// the same world to a polod in the other: every file with its owner, its
+// checkpoints good to roll back to.
+//
+// In a run where worlds are VMs this test goes from namespace mode to
+// microVM mode and back. In a run in namespace mode all three are namespace
+// mode, and it says only that a world survives polod being restarted.
+func TestWorlds_AWorldIsTheSameInBothModes(t *testing.T) {
+	d, err := bed.NewDaemon()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The last setting of a variable is the one polod gets.
+	namespace := []string{"POLO_ISOLATION=namespace"}
+	d.Env = namespace
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if d.Running() {
+			d.Stop()
+		}
+		if t.Failed() {
+			t.Logf("polod log:\n%s", d.Log())
+		}
+	})
+	mode := func() string {
+		var st struct {
+			Isolation string `json:"isolation"`
+		}
+		ownerJSON(t, d, &st, "status")
+		return st.Isolation
+	}
+	if mode() != "namespace" {
+		t.Fatalf("control: polod runs in %s mode", mode())
+	}
+	newWorld(t, d, "home")
+	wsh(t, d, "home", `useradd -m alice
+echo by-root > /srv/root.txt && chmod 640 /srv/root.txt
+ln -s root.txt /srv/link && ln /srv/root.txt /srv/hard
+mkdir -m 2775 /srv/shared && chgrp alice /srv/shared
+su -s /bin/sh -c 'echo by-alice > /home/alice/note.txt && chmod 600 /home/alice/note.txt' alice`)
+	const look = `stat -c '%n %U:%G %u:%g %a %h %F' /srv/root.txt /srv/link /srv/hard /srv/shared /home/alice /home/alice/note.txt
+cat /srv/root.txt /home/alice/note.txt; id -u alice`
+	before := wsh(t, d, "home", look)
+	if !strings.Contains(before, "/home/alice/note.txt alice:alice") || !strings.Contains(before, "by-alice") {
+		t.Fatalf("control: the world's files are not what was just made:\n%s", before)
+	}
+	var cp checkpointInfo
+	ownerJSON(t, d, &cp, "world", "checkpoint", "home")
+	hash := daemonHash(t, d, "home")
+
+	restart := func(env []string, want string) {
+		t.Helper()
+		if err := d.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		d.Env = env
+		if err := d.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if got := mode(); got != want {
+			t.Fatalf("polod runs in %s mode, want %s", got, want)
+		}
+		polo(t, d, "world", "start", "home")
+	}
+	// The run's own mode: microVM mode when worlds are VMs.
+	own := "namespace"
+	if microVM() {
+		own = "microvm"
+	}
+	restart(nil, own)
+	if got := wsh(t, d, "home", look); got != before {
+		t.Fatalf("in %s mode the world's files are not what they were in namespace mode:\n%s\nbefore:\n%s", own, got, before)
+	}
+	if got := daemonHash(t, d, "home"); got != hash {
+		t.Fatalf("in %s mode the world's tree hash is %s; in namespace mode it was %s", own, got, hash)
+	}
+	// On the host the files have the same unprivileged owners in both
+	// modes: alice is 2 000 000 plus her id inside.
+	st, err := os.Lstat(d.StateDir + "/worlds/home/upper/home/alice/note.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sys := st.Sys().(*syscall.Stat_t); sys.Uid < 2000000+1000 || sys.Uid >= 2000000+65536 || sys.Gid != sys.Uid {
+		t.Fatalf("alice's file is owned by %d:%d on the host", sys.Uid, sys.Gid)
+	}
+	// The world works here as it did there, as root and as alice, and the
+	// checkpoint from the other mode is one this mode rolls back to.
+	wsh(t, d, "home", `echo changed > /srv/root.txt; rm /srv/link
+su -s /bin/sh -c 'echo more >> /home/alice/note.txt; echo new > /srv/shared/from-alice.txt' alice`)
+	if got := wsh(t, d, "home", "stat -c '%U:%G' /srv/shared/from-alice.txt; cat /home/alice/note.txt"); got != "alice:alice\nby-alice\nmore\n" {
+		t.Fatalf("in %s mode, files made by another user of the world: %q", own, got)
+	}
+	var rb struct {
+		Match bool `json:"tree_hash_matches"`
+	}
+	ownerJSON(t, d, &rb, "world", "rollback", "home", cp.ID)
+	if got := wsh(t, d, "home", look); !rb.Match || got != before {
+		t.Fatalf("in %s mode, rolling back to the checkpoint made in namespace mode: hash matches %v, files:\n%s", own, rb.Match, got)
+	}
+	// And back.
+	wsh(t, d, "home", "su -s /bin/sh -c 'echo from-the-other-mode > /srv/shared/kept.txt' alice")
+	restart(namespace, "namespace")
+	if got := wsh(t, d, "home", "stat -c '%U:%G %a' /srv/shared/kept.txt; cat /srv/shared/kept.txt; "+look); got != "alice:alice 664\nfrom-the-other-mode\n"+before {
+		t.Fatalf("back in namespace mode, after %s mode:\n%s", own, got)
+	}
+	t.Logf("evidence: a world made in namespace mode was started by a polod in %s mode with every file, owner, mode and link as before and the same tree hash %s…; it was changed there as root and as another user, rolled back to the checkpoint from namespace mode with a matching hash, and started again in namespace mode with what was written in between", own, hash[:12])
+}

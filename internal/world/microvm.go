@@ -706,7 +706,8 @@ func (v *vmRun) ask(req worldinit.Request, timeout time.Duration) (worldinit.Rep
 // the same request, the same result.
 func (m *Manager) execVM(ctx context.Context, name string, run *running, req ExecRequest, dir string) (ExecResult, error) {
 	v := run.vm
-	conn, err := v.dial(15 * time.Second)
+	// A world that is frozen for a checkpoint answers when it is thawed.
+	conn, err := v.dial(30 * time.Second)
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("world %s: %w", name, err)
 	}

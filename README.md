@@ -40,9 +40,11 @@ Two binaries, written in Go with the standard library only:
 | Checkpoints | A world's files can be checkpointed and rolled back. A rollback reports which outside effects were undone and which cannot be. |
 | Record | An append-only, hash-chained, signed log written only by `polod`. |
 
-**Isolation in this slice uses Linux namespaces, which share the host kernel.
-That is a development boundary. The production boundary is a microVM per
-world.** See `docs/THREAT_MODEL.md` before relying on anything here.
+**By default, isolation in this slice uses Linux namespaces, which share the
+host kernel. That is a development boundary. The production boundary is a
+microVM per world**, which is the second mode: on an amd64 host with KVM,
+`POLO_ISOLATION=microvm` runs every world as a virtual machine (see "MicroVM
+mode" below). See `docs/THREAT_MODEL.md` before relying on anything here.
 
 ## Quickstart
 
@@ -57,8 +59,9 @@ make check     # as root: every test, then one line per acceptance criterion
 make demo      # as root: the scripted story, with a readable transcript
 ```
 
-`make rootfs` is the only step that uses the network. After it has run once,
-everything else works offline.
+`make rootfs` is the only step that uses the network, except on a machine
+with KVM, where `make check` also runs `make microvm` (below). After they
+have run once, everything else works offline.
 
 `make demo` is the quickest way to see what this is: it prints a transcript
 of a scripted agent being let through, refused, asked about, held, tricked by
@@ -95,6 +98,28 @@ An agent that speaks the Model Context Protocol finds the same API as an MCP
 server at `http://gate.polo.internal/mcp` (revision 2026-07-28, Streamable
 HTTP, tools only). It offers one tool for each call of the agent API and
 nothing more: what a tool call may do is decided by the same gatekeeper.
+
+## MicroVM mode
+
+On an amd64 Linux host with `/dev/kvm`, every world can be a virtual machine
+instead of a set of namespaces. A world's files, checkpoints, forks and
+everything the gatekeeper does stay exactly as they are; what changes is
+that the world's processes run on a kernel of their own.
+
+```sh
+sudo apt-get install virtiofsd     # the file server that gives a VM its world's files
+make microvm                       # download the pinned hypervisor and guest kernel, verify their SHA-256
+sudo POLO_ISOLATION=microvm POLO_MICROVM_DIR=$PWD/.cache/microvm/amd64 \
+     POLO_ROOTFS_DIR=$PWD/.cache/rootfs POLO_STATE_DIR=/var/lib/polod $(which polod) &
+sudo -E env PATH=$PATH make demo ISOLATION=microvm    # the same story, every world a VM
+```
+
+`polo` is used the same way in both modes. On a machine with KVM, `make
+check` runs the acceptance tests for A4 to A14 a second time in this mode and
+reports the result as A16; without KVM, A16 is SKIPPED. The hypervisor is
+Cloud Hypervisor and the guest kernel is Ubuntu's, both pinned in
+`internal/microvm/pins.json`. `docs/DESIGN.md` section 4.7 describes the
+mode and its limits: amd64 only, and built and tested on one kind of host.
 
 ## Documents
 

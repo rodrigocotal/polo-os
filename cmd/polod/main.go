@@ -9,6 +9,13 @@
 //	POLO_ROOTFS_DIR  where the pinned base image tarballs are
 //	POLO_BASE_CACHE  where unpacked base images are kept (default: in the state directory)
 //	POLO_ISOLATION   "namespace" (default) or "microvm"
+//
+// and, for POLO_ISOLATION=microvm:
+//
+//	POLO_MICROVM_DIR        where the pinned hypervisor and guest kernel are ("make microvm")
+//	POLO_VIRTIOFSD          the file server to use (default: the host's virtiofsd)
+//	POLO_MICROVM_MEMORY_MB  the size of every world's VM (default 512)
+//	POLO_MICROVM_CPUS       its number of CPUs (default 1)
 package main
 
 import (
