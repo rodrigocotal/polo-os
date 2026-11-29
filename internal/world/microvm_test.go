@@ -1,8 +1,10 @@
 package world
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The tail of what a VM's console or its host processes said is shown to
@@ -15,8 +17,8 @@ func TestTailBufferIsBoundedAndSafeToShow(t *testing.T) {
 			t.Fatal(n, err)
 		}
 	}
-	if len(b.buf) != 64 {
-		t.Fatalf("the buffer holds %d bytes, want its limit of 64", len(b.buf))
+	if got := b.bytes(); len(got) != 64 || len(b.ring) != 64 {
+		t.Fatalf("the buffer holds %d bytes in a ring of %d, want its limit of 64", len(got), len(b.ring))
 	}
 	if got := b.text(1000); len(got) != 64 || !strings.HasSuffix(got, "0123456789") {
 		t.Errorf("text: %q", got)
@@ -38,6 +40,65 @@ func TestTailBufferIsBoundedAndSafeToShow(t *testing.T) {
 	}
 	if (&tailBuffer{max: 8}).text(100) != "" {
 		t.Error("an empty buffer has text")
+	}
+
+	// Whatever the sizes of the writes, what is kept is the end of what
+	// was written, in order.
+	var all []byte
+	b = &tailBuffer{max: 37}
+	for i, size := range []int{1, 5, 36, 37, 38, 0, 3, 100, 7, 37, 1, 1, 74, 2} {
+		chunk := make([]byte, size)
+		for j := range chunk {
+			chunk[j] = byte('a' + (i*7+j)%26)
+		}
+		b.Write(chunk)
+		all = append(all, chunk...)
+		want := all
+		if len(want) > 37 {
+			want = want[len(want)-37:]
+		}
+		if got := b.bytes(); string(got) != string(want) {
+			t.Fatalf("after write %d of %d bytes the buffer holds %q, want %q", i, size, got, want)
+		}
+	}
+}
+
+// What a world's host processes print is read at polod's pace, not theirs.
+func TestTailBufferDrainsAtItsOwnPace(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &tailBuffer{max: 1 << 10}
+	done := make(chan struct{})
+	go func() {
+		b.drain(r)
+		close(done)
+	}()
+	// A writer that writes as fast as it can for a while.
+	written := 0
+	stop := time.Now().Add(300 * time.Millisecond)
+	chunk := []byte(strings.Repeat("x", 4096))
+	for time.Now().Before(stop) {
+		w.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+		n, _ := w.Write(chunk)
+		written += n
+	}
+	w.SetWriteDeadline(time.Time{})
+	w.Write([]byte("the end"))
+	w.Close()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("drain did not end when the writer did")
+	}
+	// At most one read of drainChunk bytes per pause, plus what a pipe holds.
+	limit := int(300*time.Millisecond/drainPause+2)*drainChunk + 1<<20
+	if written > limit {
+		t.Errorf("the writer got %d bytes through in 300ms; polod reads at most about %d", written, limit)
+	}
+	if got := b.text(100); !strings.HasSuffix(got, "the end") {
+		t.Errorf("the end of what was written is not what is kept: %q", got)
 	}
 }
 

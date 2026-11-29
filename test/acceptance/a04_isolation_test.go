@@ -373,6 +373,26 @@ func vmHostIdentity(t *testing.T, d *testbed.Daemon, initPid int, uidMap, gidMap
 		if p.Status["Seccomp"] != "2" {
 			t.Errorf("%s runs without a system call filter (Seccomp: %s)", p.Name, p.Status["Seccomp"])
 		}
+		// Neither was handed anything of polod's by mistake: no descriptor
+		// of theirs refers to polod's state outside this world, to a
+		// cgroup, or to a network namespace.
+		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", p.Pid))
+		if err != nil || len(fds) < 4 {
+			t.Fatalf("control: the descriptors of %s cannot be listed: %d, %v", p.Name, len(fds), err)
+		}
+		for _, fd := range fds {
+			target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", p.Pid, fd.Name()))
+			if err != nil {
+				continue // closed in between
+			}
+			inState := strings.HasPrefix(target, d.StateDir+"/")
+			ownWorld := strings.HasPrefix(target, worldDir(d, "home")+"/")
+			switch {
+			case inState && !ownWorld, strings.HasPrefix(target, "net:["), strings.Contains(target, "cgroup"),
+				strings.HasPrefix(target, d.Dir+"/") && !inState, strings.Contains(target, "owner.sock"):
+				t.Errorf("%s (pid %d) holds descriptor %s -> %s", p.Name, p.Pid, fd.Name(), target)
+			}
+		}
 		// Each is alone in namespaces of its own: none is polod's.
 		for _, ns := range []string{"user", "mnt", "pid", "net", "ipc", "uts", "cgroup"} {
 			mine, err1 := os.Readlink("/proc/self/ns/" + ns)

@@ -115,29 +115,82 @@ type vmRun struct {
 	nextID uint64
 }
 
-// tailBuffer keeps the last bytes written to it.
+// tailBuffer keeps the last bytes written to it, in a ring of fixed size:
+// writing costs what is written, however much came before.
 type tailBuffer struct {
-	mu  sync.Mutex
-	buf []byte
-	max int
+	mu   sync.Mutex
+	ring []byte
+	next int  // where the next byte goes
+	full bool // the ring has wrapped
+	max  int
 }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > t.max {
-		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.max:]...)
+	if t.ring == nil {
+		t.ring = make([]byte, t.max)
 	}
-	return len(p), nil
+	n := len(p)
+	if len(p) >= t.max {
+		// Only the end of it can stay.
+		copy(t.ring, p[len(p)-t.max:])
+		t.next, t.full = 0, true
+		return n, nil
+	}
+	first := copy(t.ring[t.next:], p)
+	if first < len(p) {
+		copy(t.ring, p[first:])
+		t.full = true
+	}
+	t.next = (t.next + len(p)) % t.max
+	if t.next == 0 && len(p) > 0 {
+		t.full = true
+	}
+	return n, nil
+}
+
+// bytes returns what is kept, oldest first.
+func (t *tailBuffer) bytes() []byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.full {
+		return append([]byte(nil), t.ring[:t.next]...)
+	}
+	return append(append([]byte(nil), t.ring[t.next:]...), t.ring[:t.next]...)
+}
+
+// drainRate bounds how fast polod reads what a world's host processes
+// print: at most one read of drainChunk bytes every drainPause.
+const (
+	drainChunk = 16 << 10
+	drainPause = 5 * time.Millisecond
+)
+
+// drain reads everything from r into the buffer until r ends, and closes
+// it. The writer on the other end is the guest's console, or a program that
+// works for the guest: it may write as fast as it can for as long as it
+// likes. polod reads at a pace of its own, so that this costs polod next to
+// nothing; a writer that outruns it waits.
+func (t *tailBuffer) drain(r *os.File) {
+	defer r.Close()
+	buf := make([]byte, drainChunk)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			t.Write(buf[:n])
+		}
+		if err != nil {
+			return
+		}
+		time.Sleep(drainPause)
+	}
 }
 
 // text returns the kept bytes as something safe to show: it was written by
 // a program that works for the guest.
 func (t *tailBuffer) text(max int) string {
-	t.mu.Lock()
-	data := append([]byte(nil), t.buf...)
-	t.mu.Unlock()
+	data := t.bytes()
 	if len(data) > max {
 		data = data[len(data)-max:]
 	}
@@ -315,10 +368,39 @@ type hostProc struct {
 // mapping, and waits until the launcher has become its program. extra are
 // descriptors the program inherits, numbered from 4.
 func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.SysProcIDMap, extra []*os.File,
-	cgroupDir *os.File, stdout, stderr io.Writer, prepare func(pid int) error) (*hostProc, error) {
+	cgroupDir *os.File, stdout, stderr *tailBuffer, prepare func(pid int) error) (*hostProc, error) {
 	m := w.m
+	// What the program prints goes into pipes that polod empties at its own
+	// pace (tailBuffer.drain). The program gets the writing ends; nothing
+	// of polod waits on them.
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	errR, errW := outR, outW
+	if stderr != stdout {
+		if errR, errW, err = os.Pipe(); err != nil {
+			outR.Close()
+			outW.Close()
+			return nil, err
+		}
+	}
+	closeWriters := func() {
+		outW.Close()
+		if errW != outW {
+			errW.Close()
+		}
+	}
+	closeReaders := func() {
+		outR.Close()
+		if errR != outR {
+			errR.Close()
+		}
+	}
 	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
+		closeWriters()
+		closeReaders()
 		return nil, err
 	}
 	parentFile := os.NewFile(uintptr(pair[0]), "control")
@@ -327,6 +409,8 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 	parentFile.Close()
 	if err != nil {
 		childFile.Close()
+		closeWriters()
+		closeReaders()
 		return nil, err
 	}
 	conn := c.(*net.UnixConn)
@@ -336,8 +420,8 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 		Path:   m.opts.Exe,
 		Args:   []string{"polod", arg},
 		Env:    []string{},
-		Stdout: stdout,
-		Stderr: stderr,
+		Stdout: outW,
+		Stderr: errW,
 		// Descriptor 3 is the control socket; see worldinit.ControlFD.
 		ExtraFiles: append([]*os.File{childFile}, extra...),
 		SysProcAttr: &syscall.SysProcAttr{
@@ -375,10 +459,17 @@ func (w *World) startHost(arg string, cfg worldinit.HostConfig, ids []syscall.Sy
 	err = <-started
 	// The launcher has its end of the control socket now. This copy must go:
 	// the socket closing, when the launcher becomes its program, is how
-	// polod learns that it did.
+	// polod learns that it did. The same for the writing ends of the pipes:
+	// they end when the program does.
 	childFile.Close()
+	closeWriters()
 	if err != nil {
+		closeReaders()
 		return nil, fmt.Errorf("start %s: %w", arg, err)
+	}
+	go stdout.drain(outR)
+	if errR != outR {
+		go stderr.drain(errR)
 	}
 	fail := func(err error) (*hostProc, error) {
 		syscall.Kill(p.pid, syscall.SIGKILL)
@@ -468,6 +559,9 @@ func (w *World) startVM(run *running, cgroupDir *os.File) (err error) {
 	defer fsListener.Close()
 	// From here on a failure is cleaned up by the caller, through teardown.
 	why := func(err error) error {
+		// What the programs said last is still on its way: it is read at a
+		// measured pace.
+		time.Sleep(100 * time.Millisecond)
 		var b strings.Builder
 		b.WriteString(err.Error())
 		for _, part := range []struct {

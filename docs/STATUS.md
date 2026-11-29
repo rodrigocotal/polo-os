@@ -604,7 +604,8 @@ mirrored in HTTP headers).
 
 `make check` prints the authoritative list, with the evidence for each
 criterion in the test output above it. As of this commit, on the build
-machine (Linux x86_64, no `/dev/kvm`):
+machine (Linux x86_64, no `/dev/kvm`), and on the `check` workflow's machine
+(Linux x86_64 with `/dev/kvm`) where the two differ:
 
 | Criterion | State |
 |---|---|
@@ -623,16 +624,16 @@ machine (Linux x86_64, no `/dev/kvm`):
 | A13 Taint | PASS |
 | A14 Outbox and journal | PASS |
 | A15 Demo and docs | PASS |
-| A16 MicroVM (stretch) | SKIPPED on the build machine: `/dev/kvm` is absent, so microVM mode (S1) cannot run. FAIL on a machine that has `/dev/kvm`, because S1 is not built; see `docs/BLOCKERS.md` |
+| A16 MicroVM (stretch) | SKIPPED on the build machine: `/dev/kvm` is absent, so microVM mode (S1) cannot run there. PASS on the `check` workflow's machine, which has `/dev/kvm`: all tests of A4 to A14 pass there with every world a virtual machine; see `docs/BLOCKERS.md` |
 
 ## Delegation
 
 One entry for each subagent or workflow stage that was started, with the
-task, the model asked for, and why. Two subagents were started in the whole
-run and no workflow. Neither model was fixed by configuration or replaced.
+task, the model asked for, and why. Three subagents were started in the
+whole run and no workflow. No model was fixed by configuration or replaced.
 The main session, on its own (the strongest) model, wrote everything else
-itself, including all code on a trust boundary. For S2 the answer is none:
-no subagent was started for it.
+itself, including all code on a trust boundary. No subagent wrote any part
+of S1 or S2; one reviewed them.
 
 - **M1, fake services.** Task: build `fakemail`, `fakeweb` and their shared
   request-log package (`cmd/fakemail`, `cmd/fakeweb`, `internal/fakesvc`) with

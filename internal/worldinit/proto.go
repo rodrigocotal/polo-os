@@ -1,5 +1,8 @@
-// Package worldinit is the first process of a world in namespace mode, and
-// the small protocol polod speaks with it.
+// Package worldinit is the first process of a world, and the small protocol
+// polod speaks with it. This file and init.go are namespace mode, described
+// below. vm.go is the first process of a world that is a virtual machine,
+// frame.go the protocol's shape there, and host.go the launchers of the two
+// host processes such a world has.
 //
 // polod starts its own binary again as "polod world-init" inside new user,
 // mount, PID, UTS, IPC, network and cgroup namespaces. That process:

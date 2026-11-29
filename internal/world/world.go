@@ -4,11 +4,13 @@
 //
 // This file holds the manager and the bookkeeping. layers.go is the storage
 // (overlay mounts, snapshots, tree hashes), runtime.go is namespace mode
-// (starting a world and running commands in it), checkpoint.go and diff.go
-// are the operations on top.
+// (starting a world and running commands in it), microvm.go is microVM mode
+// (the same, with the world a virtual machine), checkpoint.go and diff.go
+// are the operations on top. The storage and the operations are the same in
+// both modes.
 //
 // Namespace mode shares the host kernel. It is a development boundary; the
-// production boundary is a microVM per world.
+// production boundary is a microVM per world, which is microVM mode.
 package world
 
 import (
