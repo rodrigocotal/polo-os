@@ -91,6 +91,11 @@ on `polod`'s.
   earlier checkpoints and can still be rolled back to them, or discarded.
 - A world's own processes can send its init any signal. The init takes and
   drops them all; only `polod` ends a world, from outside.
+- What the kernel does with a process that crashes is decided by the host:
+  where the host hands core dumps to a program, a process of a world that
+  crashes is handed to that program, which runs on the host with the
+  crashed process's memory as its input. Nothing here turns that off. The
+  same goes for the two host processes of a world in microVM mode.
 - The tree hash that a rollback is checked against covers names, types,
   modes, owners, sizes, times, link targets, visible extended attributes and
   file content. It does not cover which names are hard links to one file.

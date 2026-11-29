@@ -78,7 +78,11 @@ Hardening that the design calls for and slice 1 does not have:
 
 - A system-call filter and resource limits (CPU, memory, disk, process count)
   for namespace mode, which stays a development boundary regardless.
-- A distinct host id range per world.
+- A distinct host id range per world, which would also give each world its
+  own share of what the kernel counts per user id, the quota of keys among
+  them.
+- No core dumps from a world, or from the host processes of a VM world, to
+  a core dump handler of the host.
 - Record keys in a TPM, and signed heads witnessed outside the host.
 - Response scanning for reflected credentials.
 - Incremental checkpoints (block-level or reflink snapshots) instead of a

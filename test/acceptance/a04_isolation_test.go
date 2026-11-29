@@ -27,6 +27,10 @@ import (
 //
 // Every check has a positive control, so that a pass means "the world is
 // isolated" and not "the probe did not work".
+//
+// One test goes beyond the brief's list: the keys of the session polod was
+// started in cannot be found from inside a world. A review found that they
+// could.
 
 func randomHex(t *testing.T, n int) string {
 	t.Helper()
