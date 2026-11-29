@@ -28,15 +28,20 @@ import (
 func main() {
 	bin := flag.String("bin", "", "directory with the built binaries (polod, polo, fakemail, fakeweb, scriptedagent)")
 	rootfs := flag.String("rootfs", "", "directory with the pinned base image")
+	vm := flag.String("microvm", "", "run every world as a VM, with the pinned hypervisor and guest kernel from this directory")
 	flag.Parse()
 	if !testbed.Inside() {
 		if *bin == "" || *rootfs == "" {
-			fmt.Fprintln(os.Stderr, "usage: demo -bin DIR -rootfs DIR   (\"make demo\" does this)")
+			fmt.Fprintln(os.Stderr, "usage: demo -bin DIR -rootfs DIR [-microvm DIR]   (\"make demo\" does this)")
 			os.Exit(2)
 		}
 		absBin, _ := filepath.Abs(*bin)
 		absRootfs, _ := filepath.Abs(*rootfs)
-		os.Exit(testbed.Run(testbed.Options{BinDir: absBin, RootfsDir: absRootfs}))
+		opts := testbed.Options{BinDir: absBin, RootfsDir: absRootfs}
+		if *vm != "" {
+			opts.MicroVMDir, _ = filepath.Abs(*vm)
+		}
+		os.Exit(testbed.Run(opts))
 	}
 	os.Exit(story())
 }

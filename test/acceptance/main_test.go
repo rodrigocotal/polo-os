@@ -17,6 +17,9 @@ var bed *testbed.Bed
 // is namespace mode. "microvm" makes every world a VM.
 const isolationEnv = "POLO_TEST_ISOLATION"
 
+// prebuiltEnv names a directory of binaries to test instead of building them.
+const prebuiltEnv = "POLO_TEST_BIN"
+
 // microVM reports whether this run's worlds are VMs. Tests use it where
 // what they look at on the host differs between the two modes.
 func microVM() bool { return bed != nil && bed.MicroVMDir != "" }
@@ -40,10 +43,15 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "acceptance:", err)
 		os.Exit(1)
 	}
-	bin, err := testbed.BuildBinaries(root)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "acceptance:", err)
-		os.Exit(1)
+	// A16 runs this test binary a second time, against the binaries the
+	// first run built.
+	bin, built := os.Getenv(prebuiltEnv), false
+	if bin == "" {
+		if bin, err = testbed.BuildBinaries(root); err != nil {
+			fmt.Fprintln(os.Stderr, "acceptance:", err)
+			os.Exit(1)
+		}
+		built = true
 	}
 	opts := testbed.Options{
 		BinDir:    bin,
@@ -54,7 +62,9 @@ func TestMain(m *testing.M) {
 		opts.MicroVMDir = filepath.Join(root, ".cache", "microvm", runtime.GOARCH)
 	}
 	code := testbed.Run(opts)
-	os.RemoveAll(bin)
+	if built {
+		os.RemoveAll(bin)
+	}
 	os.Exit(code)
 }
 
