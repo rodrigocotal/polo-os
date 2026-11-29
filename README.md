@@ -60,6 +60,37 @@ make demo      # as root: the scripted story, with a readable transcript
 `make rootfs` is the only step that uses the network. After it has run once,
 everything else works offline.
 
+`make demo` is the quickest way to see what this is: it prints a transcript
+of a scripted agent being let through, refused, asked about, held, tricked by
+a web page and rolled back, with every claim checked.
+
+## Using it by hand
+
+`polod` runs as root; `polo` is the owner's tool and talks to it over a Unix
+socket (`POLO_SOCKET`, by default `/run/polod/owner.sock`). With
+`bin/linux-amd64` (or `bin/linux-arm64`) on your `PATH`:
+
+```sh
+sudo POLO_ROOTFS_DIR=$PWD/.cache/rootfs POLO_STATE_DIR=/var/lib/polod $(which polod) &
+
+polo world create home && polo world start home
+polo world exec home -- /bin/bash            # root in the world, nobody outside it
+polo policy set policy.json                  # rules: allow, ask or deny; no match is deny
+polo vault put mail-token --host mail.example.com   # the value is read from standard input
+polo vault bind home mail-token              # the world gets a surrogate, never the value
+polo connector add mail.json                 # a service described as actions
+polo approvals list && polo approvals approve ap-1 --scope once
+polo outbox list                             # actions that cannot be undone, waiting
+polo world checkpoint home && polo world rollback home c1
+polo world fork home --name trial && polo world diff trial && polo world merge trial
+polo log verify                              # the record: hash chain and signature
+polo help                                    # everything else
+```
+
+Inside a world, the agent finds the rules that apply to it at
+`http://gate.polo.internal/v1/rules`, and reaches the outside only through the
+gatekeeper's proxy, which the world's environment already points at.
+
 ## Documents
 
 - `docs/DESIGN.md`: the v0.3 design and how slice 1 implements it.

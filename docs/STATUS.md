@@ -10,6 +10,9 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
   only. The VM came with Go 1.24.7; `go.mod` names the 1.27.4 toolchain and
   the `go` command fetched it from the Go module mirror.
 - `/dev/kvm` is absent, so the microVM stretch goal (S1, A16) cannot run here.
+- The `check` workflow also runs `make check` from a clean checkout on
+  GitHub's Ubuntu 24.04 runner for every push. That machine has `/dev/kvm`,
+  which changes the result for A16; see `docs/BLOCKERS.md`.
 - The kernel has no IPv6. IPv6 address rules are covered by unit tests on the
   address classifier, not by live connections.
 
@@ -26,9 +29,9 @@ Slice 1 of v0.3. This file is updated in the same commit as each milestone.
 | M6 Taint and quarantine | done |
 | M7 Connectors, outbox, journal | done |
 | M8 Agent API and demo | done |
-| M9 Close out | not started |
+| M9 Close out | done |
 | S1 MicroVM mode | not built: `/dev/kvm` is absent on the build machine |
-| S2 MCP | not started |
+| S2 MCP | not built: the required criteria came first, and there was no time left for it |
 
 ### M0 Repository
 
@@ -44,8 +47,8 @@ image and checks it against the pin and against Ubuntu's published
 acceptance criterion. Acceptance tests for A1 (repository) and A2 (build), and
 a test that the working name appears only in its five permitted forms.
 
-**Cut.** Nothing. `make demo` exists as a target but has nothing to run until
-M8.
+**Cut.** Nothing. `make demo` existed as a target from the start; the demo
+itself came with M8.
 
 ### M1 Record
 
@@ -411,9 +414,50 @@ is only visible to someone who kept a later head.
   its result.
 - Stretch S2 (the agent API as an MCP server) was not built. See M9.
 
+### M9 Close out
+
+**Built.**
+
+- `make check` builds both binaries for both architectures, fetches and
+  verifies the pinned base image if it is not there, runs every test, and
+  prints one summary line per acceptance criterion (`tools/checksummary`). A
+  skipped test never counts as a pass; A16 alone may be SKIPPED, and only
+  with the reason the brief allows. Run from a clean checkout of this commit
+  on the build machine it prints A1 to A15 as PASS and A16 as SKIPPED, and
+  exits 0.
+- The test that the documents listed in M0 are complete (the second half of
+  A15): what the brief asks of each file, a claim and a non-claim for every
+  control in the threat model, built and cut for every milestone here, a
+  result for every criterion, and task, model and reason for every subagent.
+- The documents, finished: `README.md` (with a section on using the tools by
+  hand), `docs/DESIGN.md`, `docs/THREAT_MODEL.md`, `docs/ROADMAP.md`, this
+  file, and `docs/BLOCKERS.md`.
+
+**Cut, and why.**
+
+- **S1, microVM mode, was not built.** The build machine has no `/dev/kvm`,
+  so it could not have been run or tested there. A16 is therefore SKIPPED
+  here, as the brief provides. On a machine that does have `/dev/kvm`, A16 is
+  reported as FAIL, because the production boundary is missing and a skip
+  would hide that. `docs/BLOCKERS.md` has the evidence and the open question.
+- **S2, the agent API as an MCP server, was not built.** The agent API is
+  plain HTTP and JSON; serving it over MCP as well is additive and was left
+  for after the required criteria.
+- The `check` workflow uses `actions/checkout@v4` and `actions/setup-go@v5`.
+  They work; GitHub runs them with a deprecation warning about their Node
+  version. They were left as they are.
+- **No second independent review.** The isolation code of M2 was reviewed by
+  a subagent (see Delegation) and reworked. The trust-boundary code of M3 to
+  M8 (gatekeeper, vault, grants, taint, outbox, journal) and the rework of
+  M2 were written in the main session on its strongest model, with tests
+  first and with each property checked by breaking the code on purpose, but
+  they have not had a review by a second reader.
+
 ## Acceptance criteria
 
-`make check` prints the authoritative list. As of this commit:
+`make check` prints the authoritative list, with the evidence for each
+criterion in the test output above it. As of this commit, on the build
+machine (Linux x86_64, no `/dev/kvm`):
 
 | Criterion | State |
 |---|---|
@@ -431,14 +475,16 @@ is only visible to someone who kept a later head.
 | A12 Circuit breaker | PASS |
 | A13 Taint | PASS |
 | A14 Outbox and journal | PASS |
-| A15 Demo and docs | demo: PASS; the test that the documents are complete comes with M9 |
-| A16 MicroVM (stretch) | will be SKIPPED: `/dev/kvm` is absent |
+| A15 Demo and docs | PASS |
+| A16 MicroVM (stretch) | SKIPPED on the build machine: `/dev/kvm` is absent, so microVM mode (S1) cannot run. FAIL on a machine that has `/dev/kvm`, because S1 is not built; see `docs/BLOCKERS.md` |
 
 ## Delegation
 
-One line for each subagent or workflow stage that was started, with the task,
-the model asked for, and why. The main session wrote everything else itself,
-including all code on a trust boundary.
+One entry for each subagent or workflow stage that was started, with the
+task, the model asked for, and why. Two subagents were started in the whole
+run and no workflow. Neither model was fixed by configuration or replaced.
+The main session, on its own (the strongest) model, wrote everything else
+itself, including all code on a trust boundary.
 
 - **M1, fake services.** Task: build `fakemail`, `fakeweb` and their shared
   request-log package (`cmd/fakemail`, `cmd/fakeweb`, `internal/fakesvc`) with
