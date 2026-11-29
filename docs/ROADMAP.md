@@ -26,9 +26,24 @@ in this slice:
   acceptance criteria as namespace mode. This is the production boundary.
   It needs `/dev/kvm`; `docs/STATUS.md` says whether it was built.
 - **S2. MCP.** Serve the agent API as an MCP server as well, following the
-  current MCP specification.
+  current MCP specification. Built: `docs/DESIGN.md`, section 10.1. What it
+  leaves for later is listed below.
 
 ## After slice 1
+
+Left out of the MCP endpoint (S2), on purpose:
+
+- Anything but tools. No resources, prompts, completions or subscriptions;
+  the list of tools never changes while `polod` runs.
+- Connectors as tools of their own. `connector_call` takes the connector and
+  the action as arguments; a tool per action, with a schema from the
+  connector's manifest, would read better to a model.
+- Streaming answers. Every answer is one JSON object. A held action is
+  followed with `outbox_status`, not with a stream.
+- The protocol's authorization framework. The endpoint has no credentials to
+  check: a world is identified by the listener its request arrives on.
+- Earlier protocol revisions. A client that needs the `initialize` handshake
+  is told which revision to speak and is not served.
 
 Hardening that the design calls for and slice 1 does not have:
 

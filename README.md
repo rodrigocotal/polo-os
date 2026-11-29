@@ -91,6 +91,11 @@ Inside a world, the agent finds the rules that apply to it at
 `http://gate.polo.internal/v1/rules`, and reaches the outside only through the
 gatekeeper's proxy, which the world's environment already points at.
 
+An agent that speaks the Model Context Protocol finds the same API as an MCP
+server at `http://gate.polo.internal/mcp` (revision 2026-07-28, Streamable
+HTTP, tools only). It offers one tool for each call of the agent API and
+nothing more: what a tool call may do is decided by the same gatekeeper.
+
 ## Documents
 
 - `docs/DESIGN.md`: the v0.3 design and how slice 1 implements it.

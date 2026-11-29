@@ -96,6 +96,8 @@ type Daemon struct {
 	outbox     *outbox.Outbox
 	// outboxDone is closed when the outbox has stopped delivering.
 	outboxDone chan struct{}
+	// mcpLimits bounds how fast each world may call tools; see agent_mcp.go.
+	mcpLimits mcpLimiter
 
 	// vmFiles is set in microVM mode; see microvm.go.
 	vmFiles *vmFiles
