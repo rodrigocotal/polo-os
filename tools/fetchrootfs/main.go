@@ -1,7 +1,8 @@
 // Command fetchrootfs downloads the pinned Ubuntu base root filesystem and
 // verifies it. It is the only part of the repository that talks to the
-// outside network, and it only ever fetches the pinned image and Ubuntu's
-// published checksum list.
+// outside network, and it only ever fetches pinned files and the checksum
+// lists Ubuntu publishes for them: the base image, and with -microvm the
+// hypervisor and the guest kernel of microVM mode.
 //
 // A cached file whose SHA-256 matches the pin is accepted without any
 // network access, so builds, tests and the demo run offline after the first
@@ -28,7 +29,17 @@ import (
 func main() {
 	arch := flag.String("arch", runtime.GOARCH, "architecture to fetch (amd64 or arm64), or \"all\"")
 	dir := flag.String("dir", ".cache/rootfs", "directory that holds downloaded images")
+	vm := flag.String("microvm", "", "instead of the base image, fetch the pinned hypervisor and guest kernel of microVM mode into this directory")
 	flag.Parse()
+	if *vm != "" {
+		if *arch == "all" {
+			fatal(fmt.Errorf("-microvm needs one architecture"))
+		}
+		if err := fetchMicroVM(*arch, *vm); err != nil {
+			fatal(err)
+		}
+		return
+	}
 
 	pins, err := rootfs.LoadPins()
 	if err != nil {

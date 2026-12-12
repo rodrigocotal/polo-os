@@ -4,11 +4,13 @@
 //
 // This file holds the manager and the bookkeeping. layers.go is the storage
 // (overlay mounts, snapshots, tree hashes), runtime.go is namespace mode
-// (starting a world and running commands in it), checkpoint.go and diff.go
-// are the operations on top.
+// (starting a world and running commands in it), microvm.go is microVM mode
+// (the same, with the world a virtual machine), checkpoint.go and diff.go
+// are the operations on top. The storage and the operations are the same in
+// both modes.
 //
 // Namespace mode shares the host kernel. It is a development boundary; the
-// production boundary is a microVM per world.
+// production boundary is a microVM per world, which is microVM mode.
 package world
 
 import (
@@ -93,6 +95,10 @@ type Options struct {
 	// may be nil.
 	RunFiles func(world string) map[string]RunFile
 	Log      *log.Logger
+	// Isolation is IsolationNamespace (the default) or IsolationMicroVM,
+	// and VM is what the second needs.
+	Isolation string
+	VM        *MicroVM
 	// Alert tells the owner about something that needs their attention. It
 	// may be nil.
 	Alert func(world, kind, reason string)
@@ -231,6 +237,7 @@ func NewManager(opts Options) (*Manager, error) {
 		// A mount left by a polod that did not shut down cleanly.
 		unmountAll(w.rootDir())
 		unmountAll(w.lowerViewDir())
+		unmountTree(w.vmDir())
 		// And whatever it was in the middle of.
 		if err := m.recoverWorld(w); err != nil {
 			return nil, err

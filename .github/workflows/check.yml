@@ -10,7 +10,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,7 +20,18 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      # This machine has KVM, so make check also runs A4 to A14 with every
+      # world a virtual machine (A16). The file server of that mode comes
+      # from Ubuntu's packages. The hypervisor and the guest kernel are
+      # pinned by SHA-256 and fetched by make check itself.
+      - name: file server for microVM mode
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq virtiofsd
       # The acceptance tests create namespaces, overlay mounts and network
       # interfaces, so make check runs as root. Nothing is skipped without it.
       - name: make check
         run: sudo -E env "PATH=$PATH" make check
+      # The demo once more, with every world a virtual machine.
+      - name: make demo in microVM mode
+        run: sudo -E env "PATH=$PATH" make demo ISOLATION=microvm

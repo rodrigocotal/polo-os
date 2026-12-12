@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"polo/internal/grants"
+	"polo/internal/mcp"
 	"polo/internal/world"
 )
 
@@ -40,13 +41,9 @@ func agentError(w http.ResponseWriter, status int, msg, next string) {
 func (d *Daemon) agentAPI(worldName string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/rules", func(w http.ResponseWriter, r *http.Request) { d.agentRules(w, r, worldName) })
-	mux.HandleFunc("GET /v1/approvals", func(w http.ResponseWriter, r *http.Request) {
-		agentJSON(w, http.StatusOK, map[string]any{"approvals": d.agentApprovals(worldName)})
-	})
+	mux.HandleFunc("GET /v1/approvals", func(w http.ResponseWriter, r *http.Request) { d.agentApprovalList(w, r, worldName) })
 	mux.HandleFunc("GET /v1/approvals/{id}", func(w http.ResponseWriter, r *http.Request) { d.agentApproval(w, r, worldName) })
-	mux.HandleFunc("GET /v1/grants", func(w http.ResponseWriter, r *http.Request) {
-		agentJSON(w, http.StatusOK, map[string]any{"grants": d.agentGrants(worldName)})
-	})
+	mux.HandleFunc("GET /v1/grants", func(w http.ResponseWriter, r *http.Request) { d.agentGrantList(w, r, worldName) })
 	mux.HandleFunc("POST /v1/grants/{id}/delegate", func(w http.ResponseWriter, r *http.Request) { d.agentDelegate(w, r, worldName) })
 	mux.HandleFunc("POST /v1/forks", func(w http.ResponseWriter, r *http.Request) { d.agentForkCreate(w, r, worldName) })
 	mux.HandleFunc("GET /v1/forks", func(w http.ResponseWriter, r *http.Request) { d.agentForkList(w, r, worldName) })
@@ -57,6 +54,10 @@ func (d *Daemon) agentAPI(worldName string) http.Handler {
 	mux.HandleFunc("GET /v1/outbox/{id}", func(w http.ResponseWriter, r *http.Request) { d.agentOutboxGet(w, r, worldName) })
 	mux.HandleFunc("POST /v1/checkpoints", func(w http.ResponseWriter, r *http.Request) { d.agentCheckpoint(w, r, worldName) })
 	mux.HandleFunc("POST /v1/reports", func(w http.ResponseWriter, r *http.Request) { d.agentReport(w, r, worldName) })
+	// The same API in the shape of the Model Context Protocol; see
+	// agent_mcp.go. The handler answers every method itself: the protocol
+	// says what a GET or a DELETE on this path gets.
+	mux.Handle("/mcp", d.agentMCP(worldName))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		agentError(w, http.StatusNotFound, "no such endpoint in the agent API",
 			"GET http://"+world.GateHost+"/v1/rules describes what this world may do.")
@@ -96,6 +97,7 @@ func (d *Daemon) agentRules(w http.ResponseWriter, r *http.Request, worldName st
 			"ask for a checkpoint":   "POST /v1/checkpoints  {\"note\": \"...\"}",
 			"report to the owner":    "POST /v1/reports  {\"title\": \"...\", \"body\": \"...\"}",
 			"approvals and grants":   "GET /v1/approvals, GET /v1/grants, POST /v1/grants/ID/delegate",
+			"all of it through MCP":  "POST /mcp  (Model Context Protocol " + mcp.Revision + ", Streamable HTTP; one tool for each call above)",
 		},
 		// Services the owner has described as connectors. A call is decided
 		// by the policy above, like any request to the same address.
@@ -156,6 +158,14 @@ func (d *Daemon) agentApprovals(worldName string) []agentApprovalView {
 		out = append(out, approvalView(a))
 	}
 	return out
+}
+
+func (d *Daemon) agentApprovalList(w http.ResponseWriter, r *http.Request, worldName string) {
+	agentJSON(w, http.StatusOK, map[string]any{"approvals": d.agentApprovals(worldName)})
+}
+
+func (d *Daemon) agentGrantList(w http.ResponseWriter, r *http.Request, worldName string) {
+	agentJSON(w, http.StatusOK, map[string]any{"grants": d.agentGrants(worldName)})
 }
 
 func (d *Daemon) agentApproval(w http.ResponseWriter, r *http.Request, worldName string) {

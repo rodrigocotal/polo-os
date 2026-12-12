@@ -49,6 +49,12 @@ func leftovers(t *testing.T, d *testbed.Daemon, world string) []string {
 	for _, e := range entries {
 		switch e.Name() {
 		case "meta.json", "upper", "work", "root", "lowerview", "checkpoints":
+		case "vm":
+			// In microVM mode: the mount point of the VM monitor's
+			// filesystem. It is part of a world, not something left over.
+			if !microVM() {
+				out = append(out, e.Name())
+			}
 		default:
 			out = append(out, e.Name())
 		}
